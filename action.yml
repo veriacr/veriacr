@@ -1,0 +1,32 @@
+name: 'VeriACR VPAT / OpenACR Procurement Linter'
+description: 'Lint Word (.docx), OpenACR (.yaml), or JSON ACR files against 10 higher-ed & ADA Title II procurement rules and cross-check live Playwright axe-core evidence.'
+author: 'VeriACR'
+branding:
+  icon: 'check-circle'
+  color: 'blue'
+inputs:
+  acr_file:
+    description: 'Path to your VPAT (.docx), OpenACR (.yaml), or VeriACR (.json) file'
+    required: true
+  axe_report:
+    description: 'Optional path to @axe-core/playwright JSON scan output for contradiction checking'
+    required: false
+    default: ''
+  fail_on_critical:
+    description: 'Fail the workflow if any critical procurement red flag is found (true/false)'
+    required: false
+    default: 'true'
+runs:
+  using: 'composite'
+  steps:
+    - name: Run VeriACR Linter
+      shell: bash
+      run: |
+        ARGS=("lint" "${{ inputs.acr_file }}")
+        if [ -n "${{ inputs.axe_report }}" ]; then
+          ARGS+=("--axe" "${{ inputs.axe_report }}")
+        fi
+        if [ "${{ inputs.fail_on_critical }}" = "true" ]; then
+          ARGS+=("--ci")
+        fi
+        node "${{ github.action_path }}/bin/clearacr.mjs" "${ARGS[@]}"
