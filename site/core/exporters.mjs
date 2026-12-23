@@ -164,7 +164,7 @@ function wTable(headers, rows, colWidths) {
   const bodyRows = rows
     .map((cells, rIdx) => {
       const bg = rIdx % 2 === 1 ? 'F8FAFC' : null;
-      return `<w:tr>${cells
+      return `<w:tr><w:trPr><w:cantSplit/></w:trPr>${cells
         .map((c, i) => {
           const val = typeof c === 'object' ? c.text : c;
           const cellFill = typeof c === 'object' && c.fill ? c.fill : bg;
@@ -190,10 +190,10 @@ export function exportDocxBytes(acr, editionId = null, options = {}) {
   const lint = lintACR(acr, null, null, { edition: ed.id });
   const tier = options.tier || 'pro';
   const brandFooter = options.agencyName
-    ? `Prepared by ${options.agencyName} using VeriACR.`
+    ? `Prepared by ${options.agencyName}.`
     : tier === 'free'
       ? 'Free Preview Export generated with VeriACR (upgrade at veriacr.com for clean unbranded multi-edition DOCX & Remediation Roadmap).'
-      : 'Generated with VeriACR.';
+      : '';
 
   const bodyParts = [];
 
@@ -306,8 +306,12 @@ export function exportDocxBytes(acr, editionId = null, options = {}) {
   const legalDetail =
     tier === 'free'
       ? `This Accessibility Conformance Report (ACR) is structured on the ITI ${ed.templateLabel} format. "Voluntary Product Accessibility Template" and "VPAT" are registered service marks of the Information Technology Industry Council (ITI). ${brandFooter} (Pre-flight Procurement Score: ${lint.score}/100 — ${lint.verdict}).`
-      : `This Accessibility Conformance Report (ACR) is structured on the ITI ${ed.templateLabel} format. "Voluntary Product Accessibility Template" and "VPAT" are registered service marks of the Information Technology Industry Council (ITI). ${brandFooter}`;
+      : `This Accessibility Conformance Report (ACR) is structured on the ITI ${ed.templateLabel} format. "Voluntary Product Accessibility Template" and "VPAT" are registered service marks of the Information Technology Industry Council (ITI).${brandFooter ? ' ' + brandFooter : ''}`;
   bodyParts.push(wPara(legalDetail, { size: 17, color: '475569', spacingAfter: 100 }));
+
+  const docTitle = `${meta.productName || 'Product'} ${meta.productVersion || ''} Accessibility Conformance Report (${ed.name})`.replace(/\s+/g, ' ').trim();
+  const docCreator = options.agencyName || meta.vendorName || 'Vendor';
+  const createdIso = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
 
   const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
@@ -323,11 +327,18 @@ export function exportDocxBytes(acr, editionId = null, options = {}) {
   const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:docDefaults>
-    <w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Calibri"/><w:sz w:val="20"/></w:rPr></w:rPrDefault>
+    <w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Calibri"/><w:sz w:val="20"/><w:lang w:val="en-US"/></w:rPr></w:rPrDefault>
   </w:docDefaults>
   <w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>
   <w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:pPr><w:outlineLvl w:val="1"/></w:pPr></w:style>
 </w:styles>`;
+
+  const corePropsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <dc:title>${escapeXml(docTitle)}</dc:title>
+  <dc:creator>${escapeXml(docCreator)}</dc:creator>
+  <dcterms:created xsi:type="dcterms:W3CDTF">${createdIso}</dcterms:created>
+</cp:coreProperties>`;
 
   const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -335,11 +346,13 @@ export function exportDocxBytes(acr, editionId = null, options = {}) {
   <Default Extension="xml" ContentType="application/xml"/>
   <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
   <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+  <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
 </Types>`;
 
   const rootRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
 </Relationships>`;
 
   const docRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -350,6 +363,7 @@ export function exportDocxBytes(acr, editionId = null, options = {}) {
   return createZip([
     { name: '[Content_Types].xml', content: contentTypesXml },
     { name: '_rels/.rels', content: rootRelsXml },
+    { name: 'docProps/core.xml', content: corePropsXml },
     { name: 'word/_rels/document.xml.rels', content: docRelsXml },
     { name: 'word/styles.xml', content: stylesXml },
     { name: 'word/document.xml', content: documentXml },
@@ -369,8 +383,8 @@ export function exportAccessibleHtml(acr, editionId = null, options = {}) {
   const groups = getCriteriaForEdition(ed.id);
   const lint = lintACR(acr, null, null, { edition: ed.id });
   const agencyNote = options.agencyName
-    ? `Prepared by ${escapeHtml(options.agencyName)} using VeriACR.`
-    : 'Generated by VeriACR.';
+    ? ` Prepared by ${escapeHtml(options.agencyName)}.`
+    : '';
 
   const badgeClass = (c) => {
     if (c === 'Supports') return 'badge-supports';
@@ -483,7 +497,7 @@ export function exportAccessibleHtml(acr, editionId = null, options = {}) {
     ${tablesHtml}
   </main>
   <footer>
-    <p>Structured on ITI ${escapeHtml(ed.templateLabel)}. "Voluntary Product Accessibility Template" and "VPAT" are registered service marks of the Information Technology Industry Council (ITI). ${agencyNote}</p>
+    <p>Structured on ITI ${escapeHtml(ed.templateLabel)}. "Voluntary Product Accessibility Template" and "VPAT" are registered service marks of the Information Technology Industry Council (ITI).${agencyNote}</p>
   </footer>
 </body>
 </html>`;

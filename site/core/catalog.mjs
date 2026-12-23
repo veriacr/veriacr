@@ -25,26 +25,26 @@ export const EDITIONS = {
   },
   '508': {
     id: '508',
-    name: 'Revised Section 508 Edition',
+    name: 'Revised Section 508 Edition (Web & Support)',
     templateLabel: 'VPAT® Version 2.5Rev (508)',
-    standards: ['WCAG 2.0 (A, AA)', 'Revised Section 508 (36 CFR Part 1194)'],
+    standards: ['WCAG 2.0 (A, AA)', 'Revised Section 508 (36 CFR Part 1194 — Ch. 3 FPC & Ch. 6 Support)'],
     chapters: ['wcag_a', 'wcag_aa', 's508_ch3', 's508_ch6'],
   },
   EU: {
     id: 'EU',
-    name: 'EU EN 301 549 Edition',
+    name: 'EU EN 301 549 Edition (Web & Support)',
     templateLabel: 'VPAT® Version 2.5Rev (EU)',
-    standards: ['WCAG 2.1 (A, AA)', 'EN 301 549 V3.2.1 (2021-03)'],
+    standards: ['WCAG 2.1 (A, AA)', 'EN 301 549 V3.2.1 (Ch. 9 Web via WCAG & Ch. 12 Support)'],
     chapters: ['wcag_a', 'wcag_aa', 'en301549_ch12'],
   },
   INT: {
     id: 'INT',
-    name: 'International (INT) Edition',
+    name: 'International (INT — Web & Support) Edition',
     templateLabel: 'VPAT® Version 2.5Rev (INT)',
     standards: [
       'WCAG 2.0 / 2.1 / 2.2 (A, AA)',
-      'Revised Section 508 (36 CFR Part 1194)',
-      'EN 301 549 V3.2.1 (2021-03)',
+      'Revised Section 508 (Ch. 3 FPC & Ch. 6 Support)',
+      'EN 301 549 V3.2.1 (Ch. 9 Web via WCAG & Ch. 12 Support)',
     ],
     chapters: ['wcag_a', 'wcag_aa', 's508_ch3', 's508_ch6', 'en301549_ch12'],
   },
@@ -617,23 +617,26 @@ export const ALL_CRITERIA_MAP = new Map([
   ...EN301549_CHAPTER_12.map((c) => [c.id, c]),
 ]);
 
-export function getCriteriaForEdition(editionId = 'INT') {
+export function getCriteriaForEdition(editionId = 'INT', options = {}) {
   const edition = EDITIONS[editionId] || EDITIONS.INT;
+  const wcagVer = String(options.wcagVersion || '2.2');
+  const filterWcag = (list) => (wcagVer === '2.1' ? list.filter((c) => c.wcagVersion !== '2.2') : list);
+  const stdLabel = wcagVer === '2.1' ? 'WCAG 2.0 / 2.1' : 'WCAG 2.0 / 2.1 / 2.2';
   const groups = [];
   if (edition.chapters.includes('wcag_a')) {
     groups.push({
       id: 'wcag_a',
       title: 'Table 1: Success Criteria, Level A',
-      standard: 'WCAG 2.0 / 2.1 / 2.2',
-      criteria: WCAG_CRITERIA.filter((c) => c.level === 'A'),
+      standard: stdLabel,
+      criteria: filterWcag(WCAG_CRITERIA.filter((c) => c.level === 'A')),
     });
   }
   if (edition.chapters.includes('wcag_aa')) {
     groups.push({
       id: 'wcag_aa',
       title: 'Table 2: Success Criteria, Level AA',
-      standard: 'WCAG 2.0 / 2.1 / 2.2',
-      criteria: WCAG_CRITERIA.filter((c) => c.level === 'AA'),
+      standard: stdLabel,
+      criteria: filterWcag(WCAG_CRITERIA.filter((c) => c.level === 'AA')),
     });
   }
   if (edition.chapters.includes('s508_ch3')) {

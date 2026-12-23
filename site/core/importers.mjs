@@ -190,14 +190,17 @@ function extractCriterionId(firstCell) {
 
 function parseRemediationInline(remarksText) {
   const raw = String(remarksText || '');
-  const ticketMatch = /\b(?:Tracking|Ticket)\s*:\s*([A-Z0-9_-]+)/i.exec(raw);
-  const dateMatch = /\b(?:Target\s*Fix|Target\s*Date|ETA)\s*:\s*([0-9]{4}-[0-9Q]{2}(?:-[0-9]{2})?)/i.exec(raw);
-  const waMatch = /\bWorkaround\s*:\s*([^|\]]+)/i.exec(raw);
+  const ticketMatch = /\b(?:Tracking|Ticket|Issue|Jira)\s*[:#]?\s*([A-Z]{1,10}-?\d{2,7}|[A-Z0-9_-]{3,})/i.exec(raw) ||
+    /\b([A-Z]{2,8}-\d{2,6})\b/.exec(raw);
+  const dateMatch = /\b(?:Target\s*Fix|Target\s*Date|ETA|Fixed\s+in|Planned\s+for|Scheduled\s+for)\s*[:\s-]*([0-9]{4}-[0-9Q]{2}(?:-[0-9]{2})?|Q[1-4]\s+20\d{2}|20\d{2}\s+Q[1-4]|v?\d+\.\d+(?:\.\d+)?)/i.exec(raw) ||
+    /\b(202\d-[01]\d(?:-[0-3]\d)?|202\d-Q[1-4]|Q[1-4]\s+202\d)\b/i.exec(raw);
+  const waMatch = /\bWorkaround\s*:\s*([^|\]]+)/i.exec(raw) ||
+    /\b(?:workaround|alternative\s+method|keyboard\s+shortcut\s+available)\b[^.]{0,120}/i.exec(raw);
   if (!ticketMatch && !dateMatch && !waMatch) return null;
   return {
     ticket: ticketMatch ? ticketMatch[1].trim() : '',
     targetDate: dateMatch ? dateMatch[1].trim() : '',
-    workaround: waMatch ? waMatch[1].trim() : '',
+    workaround: waMatch ? (waMatch[1] || waMatch[0]).trim() : '',
   };
 }
 
@@ -724,6 +727,327 @@ export function parseOpenAcrYaml(yamlText, filename = 'uploaded-openacr.yaml') {
     schemaVersion: 'veriacr/1.0',
     importedFrom: {
       format: 'openacr-yaml',
+      filename,
+      parsedCriteriaCount: uniqueCount,
+      rawRowCount: parsedEntries.length,
+      duplicates,
+    },
+    meta,
+    entries: parsedEntries,
+  };
+}
+
+// ============================================================
+// 3. Browser-Local PDF VPAT Text Parser (Zero Dependencies)
+// ============================================================
+async function inflateZlib(compressedBytes) {
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('DecompressionStream is required to inspect compressed PDFs.');
+  }
+  const ds = new DecompressionStream('deflate');
+  const writer = ds.writable.getWriter();
+  writer.write(compressedBytes);
+  writer.close();
+  const reader = ds.readable.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.byteLength;
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
+}
+
+function decodePdfLiteralString(raw) {
+  let out = '';
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch !== '\\') {
+      out += ch;
+      continue;
+    }
+    i++;
+    if (i >= raw.length) break;
+    const esc = raw[i];
+    if (esc === 'n') out += '\n';
+    else if (esc === 'r') out += ' ';
+    else if (esc === 't') out += ' ';
+    else if (esc === 'b' || esc === 'f') continue;
+    else if (esc === '\r') {
+      if (raw[i + 1] === '\n') i++;
+    } else if (esc === '\n') {
+      continue;
+    } else if (/[0-7]/.test(esc)) {
+      let oct = esc;
+      if (/[0-7]/.test(raw[i + 1] || '')) oct += raw[++i];
+      if (/[0-7]/.test(raw[i + 1] || '')) oct += raw[++i];
+      out += String.fromCharCode(parseInt(oct, 8));
+    } else {
+      out += esc;
+    }
+  }
+  return out;
+}
+
+function decodePdfHexString(hex) {
+  const clean = hex.replace(/\s+/g, '');
+  if (clean.length < 2) return '';
+  if (clean.startsWith('FEFF') && clean.length % 4 === 0) {
+    let out = '';
+    for (let i = 4; i + 3 < clean.length; i += 4) {
+      const code = parseInt(clean.slice(i, i + 4), 16);
+      if (code >= 32) out += String.fromCharCode(code);
+    }
+    return out;
+  }
+  let out = '';
+  for (let i = 0; i + 1 < clean.length; i += 2) {
+    const code = parseInt(clean.slice(i, i + 2), 16);
+    if (code >= 32 && code <= 126) out += String.fromCharCode(code);
+  }
+  return out;
+}
+
+function extractTextFromPdfStream(streamText) {
+  if (!/\bBT\b/.test(streamText) && !/\bTj\b|\bTJ\b/.test(streamText)) return '';
+  const lines = [];
+  let curLine = '';
+  const flushLine = () => {
+    const clean = curLine.replace(/[ \t]+/g, ' ').trim();
+    if (clean) lines.push(clean);
+    curLine = '';
+  };
+
+  let i = 0;
+  const n = streamText.length;
+  while (i < n) {
+    const ch = streamText[i];
+    if (ch === '(') {
+      let depth = 1;
+      let buf = '';
+      i++;
+      while (i < n && depth > 0) {
+        const c = streamText[i];
+        if (c === '\\') {
+          buf += c + (streamText[i + 1] || '');
+          i += 2;
+          continue;
+        }
+        if (c === '(') depth++;
+        else if (c === ')') {
+          depth--;
+          if (depth === 0) {
+            i++;
+            break;
+          }
+        }
+        buf += c;
+        i++;
+      }
+      curLine += decodePdfLiteralString(buf);
+      continue;
+    }
+    if (ch === '<' && streamText[i + 1] !== '<') {
+      const end = streamText.indexOf('>', i + 1);
+      if (end !== -1 && end - i < 4096) {
+        curLine += decodePdfHexString(streamText.slice(i + 1, end));
+        i = end + 1;
+        continue;
+      }
+    }
+    if (ch === 'T' && i + 1 < n) {
+      const op = streamText.slice(i, i + 2);
+      if (op === 'Td' || op === 'TD' || op === 'Tm' || op === 'T*') {
+        flushLine();
+        i += 2;
+        continue;
+      }
+    }
+    if (ch === 'E' && streamText[i + 1] === 'T' && (i === 0 || /\s/.test(streamText[i - 1]))) {
+      flushLine();
+      i += 2;
+      continue;
+    }
+    i++;
+  }
+  flushLine();
+  return lines.join('\n');
+}
+
+function indexOfAscii(haystack, needle, start = 0) {
+  const nb = typeof needle === 'string' ? [...needle].map((c) => c.charCodeAt(0)) : needle;
+  outer: for (let i = start; i <= haystack.length - nb.length; i++) {
+    for (let j = 0; j < nb.length; j++) {
+      if (haystack[i + j] !== nb[j]) continue outer;
+    }
+    return i;
+  }
+  return -1;
+}
+
+/**
+ * Parse a real PDF VPAT / ACR file locally without uploading bytes.
+ * Supports uncompressed and FlateDecode (zlib) text streams.
+ */
+export async function parsePdfVpat(bufferOrBytes, filename = 'uploaded-vpat.pdf') {
+  const bytes = bufferOrBytes instanceof Uint8Array ? bufferOrBytes : new Uint8Array(bufferOrBytes);
+  const latin1 = new TextDecoder('latin1');
+  if (bytes.length < 16 || !latin1.decode(bytes.subarray(0, 8)).startsWith('%PDF-')) {
+    throw new Error('Not a valid PDF file (%PDF- header missing).');
+  }
+
+  const streamTextBlocks = [];
+  let pos = 0;
+  while (pos < bytes.length) {
+    const sIdx = indexOfAscii(bytes, 'stream', pos);
+    if (sIdx === -1) break;
+    const prevCh = sIdx > 0 ? bytes[sIdx - 1] : 10;
+    const afterKw = bytes[sIdx + 6];
+    if (![10, 13, 32, 62].includes(prevCh) || (afterKw !== 10 && afterKw !== 13)) {
+      pos = sIdx + 6;
+      continue;
+    }
+    let dataStart = sIdx + 6;
+    if (bytes[dataStart] === 13 && bytes[dataStart + 1] === 10) dataStart += 2;
+    else if (bytes[dataStart] === 10 || bytes[dataStart] === 13) dataStart += 1;
+
+    const eIdx = indexOfAscii(bytes, 'endstream', dataStart);
+    if (eIdx === -1) break;
+    const dictSlice = latin1.decode(bytes.subarray(Math.max(0, sIdx - 500), sIdx));
+    pos = eIdx + 9;
+    if (/\/Subtype\s*\/Image\b/i.test(dictSlice)) continue;
+
+    let rawEnd = eIdx;
+    while (rawEnd > dataStart && (bytes[rawEnd - 1] === 10 || bytes[rawEnd - 1] === 13)) rawEnd--;
+    const rawSlice = bytes.subarray(dataStart, rawEnd);
+    let contentText = '';
+    if (/\/FlateDecode\b/i.test(dictSlice) || (rawSlice.length > 2 && rawSlice[0] === 0x78)) {
+      try {
+        const dec = await inflateZlib(rawSlice);
+        contentText = latin1.decode(dec);
+      } catch {
+        continue;
+      }
+    } else {
+      contentText = latin1.decode(rawSlice);
+    }
+    const extracted = extractTextFromPdfStream(contentText);
+    if (extracted) streamTextBlocks.push(extracted);
+  }
+
+  const fullText = streamTextBlocks.join('\n').trim();
+  const textLines = fullText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+
+  const meta = {
+    productName: '',
+    productVersion: '',
+    reportDate: '',
+    vendorName: '',
+    contactEmail: '',
+    productDescription: '',
+    edition: 'WCAG',
+    wcagVersion: /VPAT[^\n]*2\.4\b|WCAG\s*2\.1\b/i.test(fullText) && !/WCAG\s*2\.2\b/i.test(fullText) ? '2.1' : '2.2',
+    scopeUrls: [],
+    evaluationMethods: [],
+    assistiveTechMatrix: [],
+    notes: '',
+  };
+
+  for (let i = 0; i < textLines.length; i++) {
+    const line = textLines[i];
+    const next = textLines[i + 1] || '';
+    const pick = (rx) => {
+      const m = rx.exec(line);
+      if (!m) return null;
+      const tail = line.slice(m[0].length).replace(/^[:\s-]+/, '').trim();
+      return tail || next;
+    };
+    if (!meta.productName && /^Name of Product\/?Version/i.test(line)) {
+      const val = pick(/^Name of Product\/?Version/i) || '';
+      const vm = /\bv?(\d+\.\d+(?:\.\d+)?)\b/.exec(val);
+      meta.productName = vm ? val.replace(vm[0], '').trim() : val;
+      if (vm) meta.productVersion = vm[1];
+    } else if (!meta.reportDate && /^Report Date/i.test(line)) {
+      meta.reportDate = parseDateBestEffort(pick(/^Report Date/i));
+    } else if (!meta.vendorName && /^(?:Vendor|Organization|Company)/i.test(line)) {
+      meta.vendorName = pick(/^(?:Vendor|Organization|Company)(?:\s*Name)?/i) || '';
+    } else if (!meta.contactEmail && /^Contact Information/i.test(line)) {
+      const c = pick(/^Contact Information/i) || '';
+      const em = /[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+/.exec(c);
+      if (em) meta.contactEmail = em[0];
+    } else if (/^Evaluation Methods Used/i.test(line)) {
+      const val = pick(/^Evaluation Methods Used/i);
+      if (val) meta.evaluationMethods.push(val);
+    } else if (!meta.notes && /^Notes\b/i.test(line)) {
+      meta.notes = pick(/^Notes\b/i) || '';
+    }
+  }
+
+  if (!meta.contactEmail) {
+    const em = /[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+/.exec(fullText);
+    if (em) meta.contactEmail = em[0];
+  }
+  if (!meta.productName && textLines[0]) {
+    meta.productName = textLines[0].replace(/Accessibility Conformance Report/i, '').trim() || filename.replace(/\.pdf$/i, '');
+  }
+
+  const confRegex = /\b(Partially Supports|Does Not Support|Not Applicable|Not Evaluated|Mostly Compliant|Fully Compliant|Supports|N\/A)\b/i;
+  const parsedEntries = [];
+  let saw508 = false;
+  let sawEu = false;
+
+  for (let i = 0; i < textLines.length; i++) {
+    const critId = extractCriterionId(textLines[i]);
+    if (!critId) continue;
+    if (/^(302|602|603)\./.test(critId)) saw508 = true;
+    if (/^12\./.test(critId)) sawEu = true;
+
+    let chunk = textLines[i];
+    let j = i + 1;
+    while (j < textLines.length && j <= i + 4 && !extractCriterionId(textLines[j])) {
+      chunk += ' ' + textLines[j];
+      j++;
+    }
+    const cm = confRegex.exec(chunk);
+    const rawConf = cm ? cm[1] : '';
+    const conformance = normalizeConformanceFromCell(rawConf);
+    const remarksRaw = cm ? chunk.slice(cm.index + cm[0].length).replace(/^[:\s-|]+/, '').trim() : '';
+
+    parsedEntries.push({
+      criterionId: critId,
+      conformance,
+      remarks: remarksRaw,
+      remediation: parseRemediationInline(remarksRaw),
+      autoEvidence: null,
+      manualVerified: conformance !== 'Needs Manual Review' && conformance !== '',
+    });
+    i = j - 1;
+  }
+
+  if (parsedEntries.length < 3 && fullText.length < 200) {
+    throw new Error('Could not extract readable VPAT text from this PDF (likely scanned images or custom font glyph encoding). Export or save as Word .docx or OpenACR .yaml for exact auditing.');
+  }
+
+  if (saw508 && sawEu) meta.edition = 'INT';
+  else if (saw508) meta.edition = '508';
+  else if (sawEu) meta.edition = 'EU';
+  else meta.edition = 'WCAG';
+
+  const uniqueCount = new Set(parsedEntries.map((e) => e.criterionId)).size;
+  const duplicates = summarizeDuplicates(parsedEntries);
+
+  return {
+    schemaVersion: 'veriacr/1.0',
+    importedFrom: {
+      format: 'pdf',
       filename,
       parsedCriteriaCount: uniqueCount,
       rawRowCount: parsedEntries.length,

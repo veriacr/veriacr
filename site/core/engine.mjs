@@ -347,7 +347,18 @@ export function lintACR(acr, axeJson = null, referenceDateStr = null, options = 
     );
   }
 
-  const requiredGroups = getCriteriaForEdition(editionId);
+  const WCAG22_ONLY = new Set(['2.4.11', '2.5.7', '2.5.8', '3.2.6', '3.3.7', '3.3.8']);
+  const explicitVer = String(options.wcagVersion || meta.wcagVersion || '').trim();
+  const hasAny22Row = entries.some((e) => e && WCAG22_ONLY.has(String(e.criterionId ?? '').trim()));
+  const hints21 =
+    explicitVer === '2.1' ||
+    (!hasAny22Row &&
+      /vpat[^\n]*2\.4|wcag\s*2\.1\b/i.test(
+        [meta.notes, meta.templateLabel, ...(Array.isArray(meta.standards) ? meta.standards : []), ...(Array.isArray(meta.evaluationMethods) ? meta.evaluationMethods : [])].join(' ')
+      ));
+  const wcagVersion = explicitVer === '2.2' ? '2.2' : hints21 ? '2.1' : '2.2';
+
+  const requiredGroups = getCriteriaForEdition(editionId, { wcagVersion });
   const requiredIds = requiredGroups.flatMap((g) => g.criteria.map((c) => c.id));
   const requiredSet = new Set(requiredIds);
 
@@ -490,8 +501,13 @@ export function lintACR(acr, axeJson = null, referenceDateStr = null, options = 
   const uniqueEntries = [...groupedById.values()].map((rows) => rows[0]);
   const wcagEntries = uniqueEntries.filter((e) => WCAG_ID_SET.has(String(e.criterionId).trim()));
 
-  // Optional external axe-core cross-check
+  // Optional external axe-core cross-check & AT matrix pre-check (used by RF-01 & RF-05)
   const axeEvidence = axeJson ? extractAxeEvidence(axeJson) : null;
+  const methodsText = [
+    ...(Array.isArray(meta.evaluationMethods) ? meta.evaluationMethods : [String(meta.evaluationMethods || '')]),
+    ...(Array.isArray(meta.assistiveTechMatrix) ? meta.assistiveTechMatrix : []),
+  ].join(' ');
+  const hasManualAT = ASSISTIVE_TECH_PATTERNS.some((rx) => rx.test(methodsText));
 
   // --- RF-01: "100% Supports" Anomaly ---
   const activeWcag = wcagEntries.filter(
@@ -503,16 +519,27 @@ export function lintACR(acr, axeJson = null, referenceDateStr = null, options = 
     const emptySupportsRemarks = activeWcag.filter(
       (e) => e.conformance === 'Supports' && (!e.remarks || String(e.remarks).trim().length < 15)
     ).length;
-    add(
-      'RF-01',
-      'critical',
-      'Suspicious "All Supports" Claim (Too Good To Be True)',
-      `${supportsCount}/${activeWcag.length} (${Math.round(
-        supportsRatio * 100
-      )}%) of applicable evaluated WCAG criteria are marked "Supports" (${emptySupportsRemarks} with blank/minimal remarks). Higher-ed and state procurement officers routinely reject near-100% "Supports" reports on complex web apps as unverified rubber-stamping.`,
-      null,
-      'Document realistic component-level scope and any minor known exceptions honestly, and include concrete testing observations in Remarks.'
-    );
+    if (emptySupportsRemarks > 0 || !hasManualAT) {
+      add(
+        'RF-01',
+        'critical',
+        'Suspicious "All Supports" Claim (Too Good To Be True)',
+        `${supportsCount}/${activeWcag.length} (${Math.round(
+          supportsRatio * 100
+        )}%) of applicable evaluated WCAG criteria are marked "Supports" (${emptySupportsRemarks} with blank/minimal remarks${hasManualAT ? '' : ', without manual AT testing matrix'}). Higher-ed and state procurement officers routinely reject near-100% "Supports" reports on complex web apps as unverified rubber-stamping.`,
+        null,
+        'Document realistic component-level scope and any minor known exceptions honestly, and include concrete testing observations in Remarks.'
+      );
+    } else if (supportsRatio >= 0.98) {
+      add(
+        'RF-01',
+        'medium',
+        `Advisory: ${Math.round(supportsRatio * 100)}% "Supports" Claims Draw Extra Buyer Scrutiny`,
+        `${supportsCount}/${activeWcag.length} applicable WCAG criteria claim "Supports". Even with detailed remarks and a documented assistive-technology matrix, public procurement officers often request live verification or third-party audit notes when zero exceptions are listed.`,
+        null,
+        'Double-check whether minor known keyboard, focus, or contrast edge cases should be disclosed under Partially Supports.'
+      );
+    }
   }
 
   // Check excessive Not Applicable ratio (prevents bypassing RF-01 by marking most rows N/A)
@@ -590,9 +617,10 @@ export function lintACR(acr, axeJson = null, referenceDateStr = null, options = 
     }
 
     // RF-02: Blank or Boilerplate Remarks
-    const needsRemarks = ['Partially Supports', 'Does Not Support', 'Not Applicable'].includes(conf);
+    const isDefect = conf === 'Partially Supports' || conf === 'Does Not Support';
+    const isNA = conf === 'Not Applicable';
     const isBoilerplate = BOILERPLATE_REMARKS.some((rx) => rx.test(remarks));
-    if (needsRemarks && (remarks.length < 25 || isBoilerplate)) {
+    if ((isDefect && (remarks.length < 25 || isBoilerplate)) || (isNA && (remarks.length < 12 || isBoilerplate))) {
       blankOrBoilerplateCount++;
       add(
         'RF-02',
@@ -655,10 +683,14 @@ export function lintACR(acr, axeJson = null, referenceDateStr = null, options = 
     // RF-09: Missing Remediation Roadmap for Partially/Does Not Support
     if (conf === 'Partially Supports' || conf === 'Does Not Support') {
       const rem = e.remediation || {};
-      const hasDate = Boolean(rem.targetDate && String(rem.targetDate).trim());
+      const hasDate = Boolean(
+        (rem.targetDate && String(rem.targetDate).trim()) ||
+          /\b(202\d[-/Q]\d|q[1-4]\s+202\d|v\d+\.\d+|planned\s+for|scheduled\s+for|next\s+release|next\s+quarter)\b/i.test(remarks)
+      );
       const hasWorkaroundOrTicket = Boolean(
         (rem.workaround && String(rem.workaround).trim()) ||
-          (rem.ticket && String(rem.ticket).trim())
+          (rem.ticket && String(rem.ticket).trim()) ||
+          /\b(workaround|alternative|keyboard\s+method|ticket|jira|[A-Z]{2,8}-\d{2,6})\b/i.test(remarks)
       );
       if (!hasDate || !hasWorkaroundOrTicket) {
         missingRoadmapCount++;
@@ -686,12 +718,6 @@ export function lintACR(acr, axeJson = null, referenceDateStr = null, options = 
   }
 
   // --- RF-05: Automated-Only / Missing Assistive Tech Matrix ---
-  const methodsText = [
-    ...(Array.isArray(meta.evaluationMethods) ? meta.evaluationMethods : [String(meta.evaluationMethods || '')]),
-    ...(Array.isArray(meta.assistiveTechMatrix) ? meta.assistiveTechMatrix : []),
-  ].join(' ');
-
-  const hasManualAT = ASSISTIVE_TECH_PATTERNS.some((rx) => rx.test(methodsText));
   if (!methodsText.trim()) {
     add(
       'RF-05',
@@ -842,6 +868,7 @@ export function lintACR(acr, axeJson = null, referenceDateStr = null, options = 
     score,
     verdict,
     edition: editionId,
+    wcagVersion,
     counts: {
       total: findings.length,
       critical: criticalCount,

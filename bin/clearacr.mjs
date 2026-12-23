@@ -13,8 +13,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildDraftFromAxe, lintACR, diffACRs } from '../site/core/engine.mjs';
-import { parseDocxVpat, parseOpenAcrYaml } from '../site/core/importers.mjs';
+import { parseDocxVpat, parseOpenAcrYaml, parsePdfVpat } from '../site/core/importers.mjs';
 import { exportDocxBytes, exportAccessibleHtml, exportOpenAcrYaml } from '../site/core/exporters.mjs';
+
+const VERIFY_ENDPOINT = 'https://veriacr.com/api/verify-license';
 
 function parseArgs(argv) {
   const positional = [];
@@ -42,10 +44,32 @@ async function readAcrAny(filePath) {
   if (lower.endsWith('.docx')) {
     return await parseDocxVpat(fs.readFileSync(filePath), path.basename(filePath));
   }
+  if (lower.endsWith('.pdf')) {
+    return await parsePdfVpat(fs.readFileSync(filePath), path.basename(filePath));
+  }
   if (lower.endsWith('.yaml') || lower.endsWith('.yml')) {
     return parseOpenAcrYaml(fs.readFileSync(filePath, 'utf8'), path.basename(filePath));
   }
   return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+}
+
+async function verifyProLicense(rawKey) {
+  const key = String(rawKey || '').trim();
+  if (!key) return { active: false, message: '' };
+  try {
+    const resp = await fetch(VERIFY_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key, action: 'validate' }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.ok && data.valid) {
+      return { active: true, plan: data.plan || 'Pro', message: data.message || 'Verified' };
+    }
+    return { active: false, message: data.message || `License rejected (HTTP ${resp.status}).` };
+  } catch (err) {
+    return { active: false, message: `License verification request failed: ${err.message}` };
+  }
 }
 
 function readJson(filePath) {
@@ -63,9 +87,9 @@ function printUsage() {
   console.log(`VeriACR CLI (Evidence-First VPAT® 2.5Rev / OpenACR Workbench)
 
 Usage:
-  veriacr lint <vpat.docx|openacr.yaml|acr.json> [--axe <axe.json>] [--date YYYY-MM-DD] [--ci]
+  veriacr lint <vpat.docx|vpat.pdf|openacr.yaml|acr.json> [--axe <axe.json>] [--date YYYY-MM-DD] [--ci]
   veriacr import-axe <axe.json> --out <draft.json> [--name "Product"] [--version "1.0"]
-  veriacr export <vpat.docx|openacr.yaml|acr.json> [--edition WCAG|508|EU|INT] [--format docx|html|yaml|all] [--out-dir ./out]
+  veriacr export <vpat.docx|openacr.yaml|acr.json> [--edition WCAG|508|EU|INT] [--format yaml|docx|html|all] [--license <key>] [--out-dir ./out]
   veriacr diff <old-acr> <new-acr>
 `);
 }
@@ -138,35 +162,57 @@ async function main() {
   } else if (cmd === 'export') {
     const acrPath = positional[1];
     if (!acrPath) {
-      console.error('Error: missing input file (.docx, .yaml, or .json).');
+      console.error('Error: missing input file (.docx, .pdf, .yaml, or .json).');
       process.exit(2);
     }
     const acr = await readAcrAny(acrPath);
-    const edition = (flags.edition || acr.meta?.edition || 'INT').toUpperCase();
-    const format = (flags.format || 'all').toLowerCase();
+    const requestedEdition = (flags.edition || acr.meta?.edition || 'INT').toUpperCase();
+    const format = (flags.format || 'yaml').toLowerCase();
     const outDir = path.resolve(flags['out-dir'] || './out');
     fs.mkdirSync(outDir, { recursive: true });
 
-    const baseName = `${slugify(acr.meta?.productName)}-${slugify(acr.meta?.productVersion)}-vpat25-${edition.toLowerCase()}`;
+    const licKey = flags.license || flags['license-key'] || process.env.VERIACR_LICENSE_KEY || '';
+    let lic = { active: false, message: '' };
+    if (licKey) {
+      lic = await verifyProLicense(licKey);
+      if (!lic.active) {
+        console.error(`License verification failed: ${lic.message}`);
+        process.exit(2);
+      }
+    }
+
+    const activeEdition = lic.active ? requestedEdition : 'WCAG';
+    const baseName = `${slugify(acr.meta?.productName)}-${slugify(acr.meta?.productVersion)}-vpat25-${activeEdition.toLowerCase()}`;
     const written = [];
 
     if (format === 'all' || format === 'docx') {
-      const p = path.join(outDir, `${baseName}.docx`);
-      fs.writeFileSync(p, exportDocxBytes(acr, edition, { tier: 'pro' }));
+      const suffix = lic.active ? '' : '-preview';
+      const p = path.join(outDir, `${baseName}${suffix}.docx`);
+      fs.writeFileSync(p, exportDocxBytes(acr, activeEdition, { tier: lic.active ? 'pro' : 'free', agencyName: flags.agency || '' }));
       written.push(p);
+      if (!lic.active && requestedEdition !== 'WCAG') {
+        console.log(`Note: Clean unbranded ${requestedEdition} Edition .docx requires a VeriACR license key (--license <key>). Exported free WCAG preview .docx instead.`);
+      }
     }
     if (format === 'all' || format === 'html') {
-      const p = path.join(outDir, `${baseName}.html`);
-      fs.writeFileSync(p, exportAccessibleHtml(acr, edition), 'utf8');
-      written.push(p);
+      if (lic.active) {
+        const p = path.join(outDir, `${baseName}.html`);
+        fs.writeFileSync(p, exportAccessibleHtml(acr, activeEdition, { agencyName: flags.agency || '' }), 'utf8');
+        written.push(p);
+      } else if (format === 'html') {
+        console.error('Clean standalone HTML export requires a VeriACR license key (--license <key> or https://veriacr.com/#pricing). OpenACR YAML and WCAG preview .docx remain free.');
+        process.exit(2);
+      } else {
+        console.log('Note: Skipped standalone Pro .html export (pass --license <key> from https://veriacr.com/#pricing to unlock).');
+      }
     }
     if (format === 'all' || format === 'yaml') {
       const p = path.join(outDir, `${baseName}.openacr.yaml`);
-      fs.writeFileSync(p, exportOpenAcrYaml(acr, edition), 'utf8');
+      fs.writeFileSync(p, exportOpenAcrYaml(acr, requestedEdition), 'utf8');
       written.push(p);
     }
 
-    console.log(`\n✓ Exported ${edition} Edition from ${acrPath}:`);
+    console.log(`\n✓ Exported ${activeEdition} Edition from ${acrPath}:`);
     for (const w of written) {
       const sz = fs.statSync(w).size;
       console.log(`  - ${w} (${sz.toLocaleString()} bytes)`);
