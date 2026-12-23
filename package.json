@@ -1,0 +1,45 @@
+{
+  "name": "veriacr",
+  "version": "1.0.0",
+  "description": "Evidence-first VPAT 2.5Rev & OpenACR procurement red-flag linter, Playwright axe-core WCAG 2.2 mapper, and multi-edition exporter (zero dependencies).",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "veriacr": "./bin/clearacr.mjs"
+  },
+  "files": [
+    "bin/",
+    "site/core/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node test/run-all.mjs",
+    "test:functional": "node test/verify.mjs",
+    "test:adversarial": "node test/adversarial.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "keywords": [
+    "vpat",
+    "acr",
+    "openacr",
+    "wcag",
+    "wcag22",
+    "accessibility",
+    "a11y",
+    "ada-title-ii",
+    "section-508",
+    "en-301-549",
+    "axe-core",
+    "playwright",
+    "linter"
+  ],
+  "homepage": "https://veriacr.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/veriacr/veriacr.git"
+  }
+}
