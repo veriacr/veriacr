@@ -1,0 +1,90 @@
+{
+  "tool": "@axe-core/playwright",
+  "axeVersion": "4.10.2",
+  "generatedAt": "2026-12-18T14:20:00Z",
+  "product": "CourseFlow LMS",
+  "version": "3.4.0",
+  "scans": [
+    {
+      "url": "https://app.courseflow-demo.example/courses",
+      "violations": [
+        {
+          "id": "color-contrast",
+          "impact": "serious",
+          "help": "Elements must meet minimum color contrast ratio thresholds",
+          "tags": ["cat.color", "wcag2aa", "wcag143"],
+          "nodes": [
+            {
+              "target": [".course-card .badge-archived"],
+              "failureSummary": "Element has insufficient color contrast of 3.12 (foreground #7a869a, background #f4f5f7). Expected 4.5:1."
+            },
+            {
+              "target": [".sidebar-nav .quota-hint"],
+              "failureSummary": "Element has insufficient color contrast of 3.45 (foreground #8592a6, background #ffffff). Expected 4.5:1."
+            }
+          ]
+        }
+      ],
+      "incomplete": [
+        {
+          "id": "link-in-text-block",
+          "impact": "serious",
+          "help": "Links must be distinguishable without relying on color",
+          "tags": ["cat.color", "wcag2a", "wcag141"],
+          "nodes": [
+            {
+              "target": [".announcement-banner a.policy-link"],
+              "failureSummary": "Link contrast against surrounding text needs manual visual verification."
+            }
+          ]
+        }
+      ],
+      "passes": [
+        { "id": "document-title", "tags": ["wcag2a", "wcag242"], "nodes": [{ "target": ["html > head > title"] }] },
+        { "id": "html-has-lang", "tags": ["wcag2a", "wcag311"], "nodes": [{ "target": ["html"] }] },
+        { "id": "image-alt", "tags": ["wcag2a", "wcag111"], "nodes": [{ "target": [".course-thumb img"] }] },
+        { "id": "bypass", "tags": ["wcag2a", "wcag241"], "nodes": [{ "target": ["a.skip-to-main"] }] },
+        { "id": "label", "tags": ["wcag2a", "wcag332", "wcag131"], "nodes": [{ "target": ["#course-search"] }] }
+      ]
+    },
+    {
+      "url": "https://app.courseflow-demo.example/gradebook",
+      "violations": [
+        {
+          "id": "button-name",
+          "impact": "critical",
+          "help": "Buttons must have discernible text",
+          "tags": ["cat.name-role-value", "wcag2a", "wcag412"],
+          "nodes": [
+            {
+              "target": [".gradebook-toolbar button.export-csv-icon"],
+              "failureSummary": "Element does not have inner text, aria-label, or aria-labelledby."
+            }
+          ]
+        },
+        {
+          "id": "target-size",
+          "impact": "serious",
+          "help": "All touch targets must be 24px large, or leave sufficient space",
+          "tags": ["cat.sensory-and-visual-cues", "wcag22aa", "wcag258"],
+          "nodes": [
+            {
+              "target": [".gradebook-pager button.page-dot-2"],
+              "failureSummary": "Target has size 18x18px with 2px spacing, below WCAG 2.2 24x24px minimum."
+            },
+            {
+              "target": [".gradebook-pager button.page-dot-3"],
+              "failureSummary": "Target has size 18x18px with 2px spacing, below WCAG 2.2 24x24px minimum."
+            }
+          ]
+        }
+      ],
+      "incomplete": [],
+      "passes": [
+        { "id": "document-title", "tags": ["wcag2a", "wcag242"], "nodes": [{ "target": ["html > head > title"] }] },
+        { "id": "html-has-lang", "tags": ["wcag2a", "wcag311"], "nodes": [{ "target": ["html"] }] },
+        { "id": "th-has-data-cells", "tags": ["wcag2a", "wcag131"], "nodes": [{ "target": ["table.grade-grid"] }] }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,94 @@
+# Realistic official GSA OpenACR YAML sample (as exported from acreditor.section508.gov)
+title: CampusPortal Student Self-Service Accessibility Conformance Report
+catalog: 2.4-edition-508
+report_date: 2026-12-10
+product:
+  name: CampusPortal Self-Service
+  version: "4.2.1"
+  description: Higher-education student enrollment, financial aid, and course registration portal.
+author:
+  company_name: CampusPortal Systems LLC
+  email: a11y@campusportal-demo.example
+evaluation_methods_used:
+  - Automated checks with axe-core 4.10 across Chrome and Edge.
+  - Manual testing with NVDA 2025.2 + Chrome, VoiceOver + Safari 19, and keyboard-only workflows.
+notes: Prepared from GSA OpenACR Editor YAML for state university procurement review.
+chapters:
+  success_criteria_level_a:
+    criteria:
+      - num: 1.1.1
+        components:
+          - name: web
+            adherence:
+              level: supports
+              notes: All informational images and icons include descriptive alt attributes; decorative SVGs use aria-hidden.
+      - num: 1.3.1
+        components:
+          - name: web
+            adherence:
+              level: supports
+              notes: Semantic HTML headings, landmarks, and table scopes verified with NVDA browse mode.
+      - num: 2.1.1
+        components:
+          - name: web
+            adherence:
+              level: supports
+              notes: Full registration and financial aid workflows verified via keyboard-only navigation.
+      - num: 2.4.2
+        components:
+          - name: web
+            adherence:
+              level: supports
+              notes: Every portal view sets a unique descriptive document title.
+      - num: 3.1.1
+        components:
+          - name: web
+            adherence:
+              level: supports
+              notes: Root html lang attribute accurately reflects active locale.
+      - num: 3.3.2
+        components:
+          - name: web
+            adherence:
+              level: supports
+              notes: All registration form fields use persistent visible labels and format instructions.
+      - num: 4.1.2
+        components:
+          - name: web
+            adherence:
+              level: partially-supports
+              notes: Standard controls pass; the legacy Financial Aid accordion toggle lacks aria-expanded state.
+  success_criteria_level_aa:
+    criteria:
+      - num: 1.4.3
+        components:
+          - name: web
+            adherence:
+              level: partially-supports
+              notes: Primary copy meets 4.5:1; inactive waitlist chips render at 3.4:1 contrast.
+      - num: 2.4.7
+        components:
+          - name: web
+            adherence:
+              level: supports
+              notes: Visible 2px high-contrast focus indicator renders across all interactive controls.
+      - num: 2.5.8
+        components:
+          - name: web
+            adherence:
+              level: supports
+              notes: All interactive buttons meet 24x24px minimum target size.
+  functional_performance_criteria:
+    criteria:
+      - num: 302.1
+        components:
+          - name: web
+            adherence:
+              level: partially-supports
+              notes: Operable with screen readers except Financial Aid accordion state announcement (see WCAG 4.1.2).
+      - num: 302.2
+        components:
+          - name: web
+            adherence:
+              level: partially-supports
+              notes: Supports 400% zoom and reflow; minor contrast exception on waitlist chips (see WCAG 1.4.3).
