@@ -219,11 +219,30 @@ function parseRemediationInline(remarksText) {
 function parseDateBestEffort(str) {
   const s = String(str || '').trim();
   if (!s) return '';
-  const iso = /\b(\d{4}-\d{2}-\d{2})\b/.exec(s);
-  if (iso) return iso[1];
-  const parsed = Date.parse(s);
-  if (!Number.isNaN(parsed)) {
-    return new Date(parsed).toISOString().slice(0, 10);
+  let m = /\b(\d{4})-(\d{1,2})-(\d{1,2})\b/.exec(s);
+  if (m) return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+  // European DD.MM.YYYY (e.g., 27.08.2024)
+  m = /\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b/.exec(s);
+  if (m) return `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`;
+  // US M/D/YYYY (e.g., 2/10/2021)
+  m = /\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/.exec(s);
+  if (m) return `${m[3]}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`;
+  const months = {
+    jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
+    may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8,
+    sep: 9, sept: 9, september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12,
+  };
+  m = /\b([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})\b/.exec(s);
+  if (m && months[m[1].toLowerCase()]) {
+    return `${m[3]}-${String(months[m[1].toLowerCase()]).padStart(2, '0')}-${m[2].padStart(2, '0')}`;
+  }
+  m = /\b(\d{1,2})\s+([A-Za-z]+),?\s+(\d{4})\b/.exec(s);
+  if (m && months[m[2].toLowerCase()]) {
+    return `${m[3]}-${String(months[m[2].toLowerCase()]).padStart(2, '0')}-${m[1].padStart(2, '0')}`;
+  }
+  m = /\b([A-Za-z]+)\s+(\d{4})\b/.exec(s);
+  if (m && months[m[1].toLowerCase()]) {
+    return `${m[2]}-${String(months[m[1].toLowerCase()]).padStart(2, '0')}-01`;
   }
   return s;
 }
@@ -763,142 +782,61 @@ export function parseOpenAcrYaml(yamlText, filename = 'uploaded-openacr.yaml') {
 }
 
 // ============================================================
-// 3. Browser-Local PDF VPAT Text Parser (Zero Dependencies)
+// 3. Browser-Local & CLI PDF VPAT Parser (Powered by Vendored Mozilla PDF.js)
+//    Handles standard /ToUnicode CMaps, CIDFonts, compressed streams,
+//    and self-calibrating (x, y) 3-column table reconstruction offline.
 // ============================================================
-async function inflateZlib(compressedBytes) {
-  return decompressStreamBytes('deflate', compressedBytes);
+let _cachedPdfJsLib = null;
+
+async function loadPdfJsLib() {
+  if (_cachedPdfJsLib) return _cachedPdfJsLib;
+  const pdfJsUrl = new URL('../vendor/pdfjs/pdf.min.mjs', import.meta.url).href;
+  const pdfWorkerUrl = new URL('../vendor/pdfjs/pdf.worker.min.mjs', import.meta.url).href;
+  const lib = await import(pdfJsUrl);
+  if (lib.GlobalWorkerOptions) {
+    lib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+  }
+  _cachedPdfJsLib = lib;
+  return lib;
 }
 
-function decodePdfLiteralString(raw) {
+function joinPdfLineItems(items) {
+  const sorted = [...items].sort((a, b) => a.x - b.x);
   let out = '';
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i];
-    if (ch !== '\\') {
-      out += ch;
-      continue;
-    }
-    i++;
-    if (i >= raw.length) break;
-    const esc = raw[i];
-    if (esc === 'n') out += '\n';
-    else if (esc === 'r') out += ' ';
-    else if (esc === 't') out += ' ';
-    else if (esc === 'b' || esc === 'f') continue;
-    else if (esc === '\r') {
-      if (raw[i + 1] === '\n') i++;
-    } else if (esc === '\n') {
-      continue;
-    } else if (/[0-7]/.test(esc)) {
-      let oct = esc;
-      if (/[0-7]/.test(raw[i + 1] || '')) oct += raw[++i];
-      if (/[0-7]/.test(raw[i + 1] || '')) oct += raw[++i];
-      out += String.fromCharCode(parseInt(oct, 8));
-    } else {
-      out += esc;
-    }
-  }
-  return out;
-}
-
-function decodePdfHexString(hex) {
-  const clean = hex.replace(/\s+/g, '');
-  if (clean.length < 2) return '';
-  if (clean.startsWith('FEFF') && clean.length % 4 === 0) {
-    let out = '';
-    for (let i = 4; i + 3 < clean.length; i += 4) {
-      const code = parseInt(clean.slice(i, i + 4), 16);
-      if (code >= 32) out += String.fromCharCode(code);
-    }
-    return out;
-  }
-  let out = '';
-  for (let i = 0; i + 1 < clean.length; i += 2) {
-    const code = parseInt(clean.slice(i, i + 2), 16);
-    if (code >= 32 && code <= 126) out += String.fromCharCode(code);
-  }
-  return out;
-}
-
-function extractTextFromPdfStream(streamText) {
-  if (!/\bBT\b/.test(streamText) && !/\bTj\b|\bTJ\b/.test(streamText)) return '';
-  const lines = [];
-  let curLine = '';
-  const flushLine = () => {
-    const clean = curLine.replace(/[ \t]+/g, ' ').trim();
-    if (clean) lines.push(clean);
-    curLine = '';
-  };
-
-  let i = 0;
-  const n = streamText.length;
-  while (i < n) {
-    const ch = streamText[i];
-    if (ch === '(') {
-      let depth = 1;
-      let buf = '';
-      i++;
-      while (i < n && depth > 0) {
-        const c = streamText[i];
-        if (c === '\\') {
-          buf += c + (streamText[i + 1] || '');
-          i += 2;
-          continue;
-        }
-        if (c === '(') depth++;
-        else if (c === ')') {
-          depth--;
-          if (depth === 0) {
-            i++;
-            break;
-          }
-        }
-        buf += c;
-        i++;
-      }
-      curLine += decodePdfLiteralString(buf);
-      continue;
-    }
-    if (ch === '<' && streamText[i + 1] !== '<') {
-      const end = streamText.indexOf('>', i + 1);
-      if (end !== -1 && end - i < 4096) {
-        curLine += decodePdfHexString(streamText.slice(i + 1, end));
-        i = end + 1;
-        continue;
+  let prevEnd = null;
+  for (const it of sorted) {
+    const t = it.str;
+    if (!t) continue;
+    if (prevEnd !== null) {
+      const gap = it.x - prevEnd;
+      if (gap > Math.max(1.5, (it.h || 10) * 0.14) && !out.endsWith(' ') && !t.startsWith(' ')) {
+        out += ' ';
       }
     }
-    if (ch === 'T' && i + 1 < n) {
-      const op = streamText.slice(i, i + 2);
-      if (op === 'Td' || op === 'TD' || op === 'Tm' || op === 'T*') {
-        flushLine();
-        i += 2;
-        continue;
-      }
-    }
-    if (ch === 'E' && streamText[i + 1] === 'T' && (i === 0 || /\s/.test(streamText[i - 1]))) {
-      flushLine();
-      i += 2;
-      continue;
-    }
-    i++;
+    out += t;
+    prevEnd = it.x + (it.w || 0);
   }
-  flushLine();
-  return lines.join('\n');
+  return out.replace(/[ \t]+/g, ' ').trim();
 }
 
-function indexOfAscii(haystack, needle, start = 0) {
-  const nb = typeof needle === 'string' ? [...needle].map((c) => c.charCodeAt(0)) : needle;
-  outer: for (let i = start; i <= haystack.length - nb.length; i++) {
-    for (let j = 0; j < nb.length; j++) {
-      if (haystack[i + j] !== nb[j]) continue outer;
-    }
-    return i;
-  }
-  return -1;
+function normalizePdfConformanceCell(raw) {
+  const text = String(raw || '').replace(/\s+/g, ' ').trim();
+  if (!text) return '';
+  const m = /\b(Partially\s*Supports|Does\s*Not\s*Support|Not\s*Applicable|Not\s*Evaluated|Mostly\s*Compliant|Fully\s*Compliant|Supports|N\/A)\b/i.exec(text);
+  if (!m) return text;
+  const low = m[1].replace(/\s+/g, ' ').toLowerCase();
+  if (low === 'supports') return 'Supports';
+  if (low === 'partially supports') return 'Partially Supports';
+  if (low === 'does not support') return 'Does Not Support';
+  if (low === 'not applicable') return 'Not Applicable';
+  if (low === 'not evaluated') return 'Not Evaluated';
+  if (low === 'n/a') return 'N/A';
+  return m[1].trim();
 }
 
 /**
- * Parse a real PDF VPAT / ACR file locally without uploading bytes.
- * Supports uncompressed and FlateDecode (zlib) text streams.
+ * Parse a real PDF VPAT / ACR file locally without uploading bytes,
+ * using vendored Mozilla PDF.js for accurate /ToUnicode CMap decoding and (x, y) table layout.
  */
 export async function parsePdfVpat(bufferOrBytes, filename = 'uploaded-vpat.pdf') {
   const bytes = bufferOrBytes instanceof Uint8Array ? bufferOrBytes : new Uint8Array(bufferOrBytes);
@@ -907,149 +845,320 @@ export async function parsePdfVpat(bufferOrBytes, filename = 'uploaded-vpat.pdf'
     throw new Error('Not a valid PDF file (%PDF- header missing).');
   }
 
-  const streamTextBlocks = [];
-  let pos = 0;
-  while (pos < bytes.length) {
-    const sIdx = indexOfAscii(bytes, 'stream', pos);
-    if (sIdx === -1) break;
-    const prevCh = sIdx > 0 ? bytes[sIdx - 1] : 10;
-    const afterKw = bytes[sIdx + 6];
-    if (![10, 13, 32, 62].includes(prevCh) || (afterKw !== 10 && afterKw !== 13)) {
-      pos = sIdx + 6;
-      continue;
-    }
-    let dataStart = sIdx + 6;
-    if (bytes[dataStart] === 13 && bytes[dataStart + 1] === 10) dataStart += 2;
-    else if (bytes[dataStart] === 10 || bytes[dataStart] === 13) dataStart += 1;
-
-    const eIdx = indexOfAscii(bytes, 'endstream', dataStart);
-    if (eIdx === -1) break;
-    const rawWindow = latin1.decode(bytes.subarray(Math.max(0, sIdx - 500), sIdx));
-    const dictStart = rawWindow.lastIndexOf('<<');
-    const dictSlice = dictStart !== -1 ? rawWindow.slice(dictStart) : rawWindow;
-    pos = eIdx + 9;
-    if (/\/Subtype\s*\/Image\b/i.test(dictSlice)) continue;
-
-    let rawEnd = eIdx;
-    while (rawEnd > dataStart && (bytes[rawEnd - 1] === 10 || bytes[rawEnd - 1] === 13)) rawEnd--;
-    const rawSlice = bytes.subarray(dataStart, rawEnd);
-    let contentText = '';
-    if (/\/FlateDecode\b/i.test(dictSlice) || (rawSlice.length > 2 && rawSlice[0] === 0x78)) {
-      try {
-        const dec = await inflateZlib(rawSlice);
-        contentText = latin1.decode(dec);
-      } catch {
-        continue;
-      }
-    } else {
-      contentText = latin1.decode(rawSlice);
-    }
-    const extracted = extractTextFromPdfStream(contentText);
-    if (extracted) streamTextBlocks.push(extracted);
+  let pdfDoc;
+  try {
+    const pdfjsLib = await loadPdfJsLib();
+    const loadingTask = pdfjsLib.getDocument({
+      data: new Uint8Array(bytes),
+      verbosity: 0,
+      disableFontFace: true,
+      useSystemFonts: true,
+    });
+    pdfDoc = await loadingTask.promise;
+  } catch (err) {
+    throw new Error(
+      `Could not open PDF via PDF.js (${err?.message || 'corrupt or encrypted PDF'}). Upload the source Word .docx or OpenACR .yaml for exact auditing.`
+    );
   }
 
-  const fullText = streamTextBlocks.join('\n').trim();
-  const textLines = fullText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const pageLines = [];
+  for (let p = 1; p <= pdfDoc.numPages; p++) {
+    const page = await pdfDoc.getPage(p);
+    const tc = await page.getTextContent();
+    const rawItems = [];
+    for (const it of tc.items) {
+      if (!it.str || !it.str.trim()) continue;
+      const x = it.transform[4];
+      const y = it.transform[5];
+      const h = Math.abs(it.transform[3]) || Math.abs(it.height) || 10;
+      const w = it.width || 0;
+      rawItems.push({ str: it.str, x, y, w, h });
+    }
+    rawItems.sort((a, b) => b.y - a.y || a.x - b.x);
+    const lines = [];
+    for (const it of rawItems) {
+      const last = lines[lines.length - 1];
+      if (last && Math.abs(last.y - it.y) <= Math.max(3.5, it.h * 0.45)) {
+        last.items.push(it);
+      } else {
+        lines.push({ page: p, y: it.y, items: [it] });
+      }
+    }
+    for (const ln of lines) {
+      ln.text = joinPdfLineItems(ln.items);
+      pageLines.push(ln);
+    }
+  }
+
+  const isRunningChrome = (t) =>
+    /^Page\s+\d+\s+of\s+\d+$/i.test(t) ||
+    /^\d{1,3}$/.test(t) ||
+    /^_{5,}$/.test(t) ||
+    /^["“]?Voluntary Product Accessibility Template/i.test(t) ||
+    /registered service marks of/i.test(t) ||
+    /service marks of the Information Technology/i.test(t) ||
+    /Level Access\s*\|\s*Client/i.test(t);
+
+  const isTableHeaderLine = (idx) => {
+    const ln = pageLines[idx];
+    if (!ln) return false;
+    const hasStandaloneCriteria = ln.items.some((it) => /^Criteria\b/i.test(it.str.trim()));
+    if (!hasStandaloneCriteria) return false;
+    const win = pageLines.slice(idx, idx + 3).map((l) => l.text).join(' ');
+    return /\b(Conformance|Evaluation|Remarks)\b/i.test(win);
+  };
+
+  let firstTableIdx = -1;
+  for (let i = 0; i < pageLines.length; i++) {
+    if (isTableHeaderLine(i)) {
+      firstTableIdx = i;
+      break;
+    }
+  }
+  if (firstTableIdx === -1) firstTableIdx = Math.min(pageLines.length, 80);
+
+  const headerLines = pageLines
+    .slice(0, firstTableIdx)
+    .map((l) => l.text)
+    .filter((t) => t && !isRunningChrome(t));
+  const headerJoined = headerLines.join('\n');
+
+  const sectionLabels = [
+    { key: 'productNameRaw', rx: /^Name\s+of\s+Product(?:\s*[/&]\s*Version)?\s*[:|-]?\s*(.*)$/i },
+    { key: 'reportDateRaw', rx: /^Report\s+Date\s*[:|-]?\s*(.*)$/i },
+    { key: 'productDescription', rx: /^Product\s+Description\s*[:|-]?\s*(.*)$/i },
+    { key: 'vendorName', rx: /^(?:Vendor|Organization|Company)(?:\s*Name)?\s*[:|-]?\s*(.*)$/i },
+    { key: 'contactRaw', rx: /^Contact\s+Information\s*[:|-]?\s*(.*)$/i },
+    { key: 'notes', rx: /^Notes\s*[:|-]?\s*(.*)$/i },
+    { key: 'evalMethods', rx: /^Evaluation\s+Methods\s+Used\s*[:|-]?\s*(.*)$/i },
+    { key: '_stop', rx: /^(?:Applicable\s+Standards\/Guidelines|Applicable\s+Standards$|Terms$|WCAG\s+2\.x\s+Report|Table\s+\d|Update\s+Date)/i },
+  ];
+
+  const blocks = {};
+  let activeKey = null;
+  for (const line of headerLines) {
+    let matched = false;
+    for (const s of sectionLabels) {
+      const m = s.rx.exec(line);
+      if (m) {
+        activeKey = s.key === '_stop' ? null : s.key;
+        if (activeKey) {
+          blocks[activeKey] = (blocks[activeKey] ? blocks[activeKey] + ' ' : '') + (m[1] || '').trim();
+        }
+        matched = true;
+        break;
+      }
+    }
+    if (!matched && activeKey) {
+      blocks[activeKey] = (blocks[activeKey] ? blocks[activeKey] + ' ' : '') + line;
+    }
+  }
+
+  // Detect WCAG 2.1 vs 2.2 accurately (respecting "WCAG 2.2 Level A (No)")
+  let wcagVersion = '2.2';
+  const has22No = /Web\s+Content\s+Accessibility\s+Guidelines\s+2\.2[\s\S]{0,140}Level\s+A\s*[\(\-: ]*No\b/i.test(headerJoined);
+  const has22Yes = /Web\s+Content\s+Accessibility\s+Guidelines\s+2\.2[\s\S]{0,140}Level\s+A\s*[\(\-: ]*Yes\b/i.test(headerJoined);
+  const has21Yes = /Web\s+Content\s+Accessibility\s+Guidelines\s+2\.1[\s\S]{0,140}Level\s+A\s*[\(\-: ]*Yes\b/i.test(headerJoined);
+  const has20Yes = /Web\s+Content\s+Accessibility\s+Guidelines\s+2\.0[\s\S]{0,140}Level\s+A\s*[\(\-: ]*Yes\b/i.test(headerJoined);
+  const explicit21Prose = /\bWCAG\s*2\.1\b/i.test(headerJoined) && !/\bWCAG\s*2\.2\b/i.test(headerJoined);
+  if (has22No || explicit21Prose || (!has22Yes && (has21Yes || has20Yes || /VPAT[^\n]*2\.4\b/i.test(headerJoined)))) {
+    wcagVersion = '2.1';
+  }
 
   const meta = {
     productName: '',
     productVersion: '',
-    reportDate: '',
-    vendorName: '',
+    reportDate: parseDateBestEffort(blocks.reportDateRaw || ''),
+    vendorName: (blocks.vendorName || '').trim(),
     contactEmail: '',
-    productDescription: '',
+    productDescription: (blocks.productDescription || '').trim(),
     edition: 'WCAG',
-    wcagVersion: /VPAT[^\n]*2\.4\b|WCAG\s*2\.1\b/i.test(fullText) && !/WCAG\s*2\.2\b/i.test(fullText) ? '2.1' : '2.2',
+    wcagVersion,
     scopeUrls: [],
-    evaluationMethods: [],
+    evaluationMethods: (blocks.evalMethods || '').trim() ? [(blocks.evalMethods || '').trim()] : [],
     assistiveTechMatrix: [],
-    notes: '',
+    notes: (blocks.notes || '').trim(),
   };
 
-  for (let i = 0; i < textLines.length; i++) {
-    const line = textLines[i];
-    const next = textLines[i + 1] || '';
-    const pick = (rx) => {
-      const m = rx.exec(line);
-      if (!m) return null;
-      const tail = line.slice(m[0].length).replace(/^[:\s-]+/, '').trim();
-      return tail || next;
-    };
-    if (!meta.productName && /^Name of Product\/?Version/i.test(line)) {
-      const val = pick(/^Name of Product\/?Version/i) || '';
-      const vm = /\bv?(\d+\.\d+(?:\.\d+)?)\b/.exec(val);
-      meta.productName = vm ? val.replace(vm[0], '').trim() : val;
-      if (vm) meta.productVersion = vm[1];
-    } else if (!meta.reportDate && /^Report Date/i.test(line)) {
-      meta.reportDate = parseDateBestEffort(pick(/^Report Date/i));
-    } else if (!meta.vendorName && /^(?:Vendor|Organization|Company)/i.test(line)) {
-      meta.vendorName = pick(/^(?:Vendor|Organization|Company)(?:\s*Name)?/i) || '';
-    } else if (!meta.contactEmail && /^Contact Information/i.test(line)) {
-      const c = pick(/^Contact Information/i) || '';
-      const em = /[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+/.exec(c);
-      if (em) meta.contactEmail = em[0];
-    } else if (/^Evaluation Methods Used/i.test(line)) {
-      const val = pick(/^Evaluation Methods Used/i);
-      if (val) meta.evaluationMethods.push(val);
-    } else if (!meta.notes && /^Notes\b/i.test(line)) {
-      meta.notes = pick(/^Notes\b/i) || '';
+  if (blocks.productNameRaw) {
+    const val = blocks.productNameRaw.trim();
+    const vm = /\bv?(?:Version\s*)?(\d+\.\d+(?:\.\d+)?)\b/i.exec(val);
+    meta.productName = vm ? val.replace(vm[0], '').replace(/[|,:;\s]+$/, '').trim() : val;
+    if (vm) meta.productVersion = vm[1];
+  }
+  const em = /[^\s@,;()]+@[^\s@,;()]+\.[^\s@,;()]+/.exec(blocks.contactRaw || headerJoined);
+  if (em) meta.contactEmail = em[0];
+  if (!meta.vendorName && meta.contactEmail) {
+    const dom = meta.contactEmail.split('@')[1] || '';
+    const base = dom.split('.')[0] || '';
+    if (base && !['gmail', 'outlook', 'yahoo', 'hotmail', 'icloud'].includes(base.toLowerCase())) {
+      meta.vendorName = base.charAt(0).toUpperCase() + base.slice(1);
+    }
+  }
+  if (!meta.productName && headerLines[0]) {
+    meta.productName = headerLines[0].replace(/Accessibility Conformance Report/i, '').trim() || filename.replace(/\.pdf$/i, '');
+  }
+
+  // Self-calibrate column X boundaries from BOTH table headers and actual conformance values
+  const confHeaderStarts = [];
+  const confHeaderEnds = [];
+  const remHeaderStarts = [];
+  const statusStarts = [];
+  const statusEnds = [];
+  const statusExactRe = /^(Supports|Partially\s*Supports|Does\s*Not\s*Support|Not\s*Applicable|Not\s*Evaluated|Partially|Does\s*Not)$/i;
+
+  for (let idx = firstTableIdx; idx < pageLines.length; idx++) {
+    const ln = pageLines[idx];
+    if (isTableHeaderLine(idx)) {
+      for (const l2 of pageLines.slice(idx, idx + 2)) {
+        for (const it of l2.items) {
+          const s = it.str.trim();
+          if (/^(?:Conformance|Evaluation)\b/i.test(s)) {
+            confHeaderStarts.push(it.x);
+            confHeaderEnds.push(it.x + it.w);
+          }
+          if (/^(?:Remarks|Explanations?)\b/i.test(s)) {
+            remHeaderStarts.push(it.x);
+          }
+        }
+      }
+    }
+    const leftPrefix = joinPdfLineItems(ln.items.filter((it) => it.x < 190));
+    if (extractCriterionId(leftPrefix)) {
+      for (const it of ln.items) {
+        if (it.x >= 150 && statusExactRe.test(it.str.trim())) {
+          statusStarts.push(it.x);
+          statusEnds.push(it.x + it.w);
+        }
+      }
     }
   }
 
-  if (!meta.contactEmail) {
-    const em = /[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+/.exec(fullText);
-    if (em) meta.contactEmail = em[0];
-  }
-  if (!meta.productName && textLines[0]) {
-    meta.productName = textLines[0].replace(/Accessibility Conformance Report/i, '').trim() || filename.replace(/\.pdf$/i, '');
+  let defaultConfX = statusStarts.length
+    ? Math.min(...statusStarts) - 8
+    : confHeaderStarts.length
+      ? Math.min(...confHeaderStarts) - 10
+      : 210;
+  if (confHeaderStarts.length) {
+    defaultConfX = Math.min(defaultConfX, Math.min(...confHeaderStarts) - 8);
   }
 
-  const confRegex = /\b(Partially Supports|Does Not Support|Not Applicable|Not Evaluated|Mostly Compliant|Fully Compliant|Supports|N\/A)\b/i;
+  // Key geometry insight: "Remarks and Explanations" headers are often centered inside Column 2,
+  // while actual Remarks body text starts left-aligned just past the right edge of Column 1 ("Conformance Level").
+  const col1RightEdge = Math.max(
+    confHeaderEnds.length ? Math.max(...confHeaderEnds) : 0,
+    statusEnds.length ? Math.max(...statusEnds) : 0
+  );
+  const remHeaderMin = remHeaderStarts.length ? Math.min(...remHeaderStarts) - 8 : 0;
+  let defaultRemX =
+    col1RightEdge > defaultConfX + 40
+      ? remHeaderMin > col1RightEdge + 6
+        ? Math.min(col1RightEdge + 8, remHeaderMin)
+        : col1RightEdge + 8
+      : remHeaderMin > defaultConfX + 45
+        ? remHeaderMin
+        : defaultConfX + 115;
+
+  let confX = defaultConfX;
+  let remX = defaultRemX;
+  let inTable = false;
+  let currentRow = null;
+  let pendingRem = [];
   const parsedEntries = [];
   let saw508 = false;
   let sawEu = false;
 
-  for (let i = 0; i < textLines.length; i++) {
-    const line = textLines[i];
-    const critId = extractCriterionId(line);
-    if (!critId) continue;
+  const flushRow = () => {
+    if (!currentRow) return;
+    let confRaw = currentRow.confParts.join(' ').replace(/\s+/g, ' ').trim();
+    let remRaw = currentRow.remParts.join(' ').replace(/\s+/g, ' ').trim();
 
-    // Avoid treating inline cross-references inside remarks (e.g. "See 602.3", "12.1.2 Electronic Docs :") as separate criterion rows.
-    const prevLine = i > 0 ? textLines[i - 1] : '';
-    const isCrossRefStyle =
-      /^(602|603|12)\./.test(critId) &&
-      (/\b(?:see|applies to|electronic docs?|authoring|section)\b[:\s]*$/i.test(prevLine) ||
-        /^[\d.]+[\s,;:]*$/i.test(line));
-    if (isCrossRefStyle && parsedEntries.length > 0) continue;
-
-    if (/^(302|602|603)\./.test(critId)) saw508 = true;
-    if (/^12\./.test(critId)) sawEu = true;
-
-    let chunk = line;
-    let j = i + 1;
-    while (j < textLines.length && j <= i + 4 && !extractCriterionId(textLines[j])) {
-      chunk += ' ' + textLines[j];
-      j++;
+    const statusLead = /^(Partially\s*Supports|Does\s*Not\s*Support|Not\s*Applicable|Not\s*Evaluated|Supports)\b(.*)$/i;
+    if (!confRaw && remRaw) {
+      const rm = statusLead.exec(remRaw);
+      if (rm) {
+        confRaw = rm[1];
+        remRaw = rm[2].trim();
+      }
     }
-    const cm = confRegex.exec(chunk);
-    const rawConf = cm ? cm[1] : '';
-    const conformance = normalizeConformanceFromCell(rawConf);
-    const remarksRaw = cm ? chunk.slice(cm.index + cm[0].length).replace(/^[:\s-|]+/, '').trim() : '';
+    if (!confRaw && currentRow.col0Tail) {
+      const cm = /\b(Partially\s*Supports|Does\s*Not\s*Support|Not\s*Applicable|Not\s*Evaluated|Supports)\b/i.exec(currentRow.col0Tail);
+      if (cm) confRaw = cm[1];
+    }
 
+    const conformance = normalizePdfConformanceCell(confRaw);
     parsedEntries.push({
-      criterionId: critId,
+      criterionId: currentRow.criterionId,
       conformance,
-      remarks: remarksRaw,
-      remediation: parseRemediationInline(remarksRaw),
+      remarks: remRaw,
+      remediation: parseRemediationInline(remRaw),
       autoEvidence: null,
       manualVerified: conformance !== 'Needs Manual Review' && conformance !== '',
     });
-    i = j - 1;
-  }
+    currentRow = null;
+  };
 
-  const hasReadableVpatKeywords = /\b(VPAT|Accessibility Conformance Report|Conformance Level|Section 508|EN 301 549|WCAG)\b/i.test(fullText);
-  if (parsedEntries.length < 3 && (fullText.length < 200 || !hasReadableVpatKeywords)) {
-    throw new Error('Could not extract readable VPAT text from this PDF (likely scanned images or custom font glyph encoding without standard Unicode mapping). Export or save as Word .docx or OpenACR .yaml for exact auditing.');
+  for (let idx = firstTableIdx; idx < pageLines.length; idx++) {
+    const ln = pageLines[idx];
+    const t = ln.text;
+    if (!t || isRunningChrome(t)) continue;
+
+    if (isTableHeaderLine(idx)) {
+      flushRow();
+      pendingRem = [];
+      inTable = true;
+      const nextT = pageLines[idx + 1]?.text || '';
+      if (/\b(Level|Explanations)\b/i.test(nextT) && !extractCriterionId(nextT) && !/\bCriteria\b/i.test(nextT)) {
+        idx++;
+      }
+      continue;
+    }
+
+    if (/^(?:Table\s+\d+\s*:|Chapter\s+\d+\s*:|Legal\s+Disclaimer|Notes\s*:|WCAG\s+2\.x\s+Report|Revised\s+Section\s+508\s+Report|EN\s+301\s+549\s+Report)/i.test(t)) {
+      flushRow();
+      pendingRem = [];
+      if (/^Legal\s+Disclaimer/i.test(t)) inTable = false;
+      continue;
+    }
+
+    if (!inTable) continue;
+
+    const col0 = joinPdfLineItems(ln.items.filter((it) => it.x < confX));
+    const col1 = joinPdfLineItems(ln.items.filter((it) => it.x >= confX && it.x < remX));
+    const col2 = joinPdfLineItems(ln.items.filter((it) => it.x >= remX));
+
+    const cid = extractCriterionId(col0);
+    if (cid) {
+      flushRow();
+      if (/^(302|602|603)\./.test(cid)) saw508 = true;
+      if (/^12\./.test(cid)) sawEu = true;
+      currentRow = {
+        criterionId: cid,
+        col0Tail: col0,
+        confParts: col1 ? [col1] : [],
+        remParts: [...pendingRem, ...(col2 ? [col2] : [])],
+      };
+      pendingRem = [];
+    } else if (currentRow) {
+      // Stop accumulating if an out-of-scope criterion (e.g., Level AAA 1.2.6 or EN 9.x) starts in col0
+      if (/^(?:SC\s+)?\d{1,3}\.\d{1,2}(?:\.\d{1,2})?(?:\.\d{1,2})?\b/.test(col0)) {
+        flushRow();
+        pendingRem = [];
+      } else {
+        if (col1) currentRow.confParts.push(col1);
+        if (col2) currentRow.remParts.push(col2);
+      }
+    } else if (!col0 && !col1 && col2) {
+      // Vertically-centered first row (e.g., AIM PDF where Remarks starts slightly above Criteria text)
+      pendingRem.push(col2);
+    }
+  }
+  flushRow();
+
+  if (parsedEntries.length < 3) {
+    throw new Error(
+      'Could not extract structured VPAT criteria rows from this PDF (it may be scanned images or use a non-standard visual layout). Upload the source Word .docx or OpenACR .yaml for exact row-by-row auditing.'
+    );
   }
 
   if (saw508 && sawEu) meta.edition = 'INT';
@@ -1068,6 +1177,8 @@ export async function parsePdfVpat(bufferOrBytes, filename = 'uploaded-vpat.pdf'
       parsedCriteriaCount: uniqueCount,
       rawRowCount: parsedEntries.length,
       duplicates,
+      heuristicNotice:
+        'PDF parsed locally via Mozilla PDF.js text-coordinate extraction. Because PDFs lack native table markup, confirm any flagged layout/blank-remark findings against your source Word .docx or OpenACR .yaml.',
     },
     meta,
     entries: parsedEntries,

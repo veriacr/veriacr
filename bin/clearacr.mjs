@@ -116,6 +116,9 @@ async function main() {
 
     console.log(`\n=== VeriACR Procurement Red-Flag Linter ===`);
     console.log(`Input   : ${acrPath}${acr.importedFrom ? ` (${acr.importedFrom.format}, ${acr.importedFrom.parsedCriteriaCount} unique / ${acr.importedFrom.rawRowCount} raw rows)` : ''}`);
+    if (acr.importedFrom?.heuristicNotice) {
+      console.log(`Notice  : ${acr.importedFrom.heuristicNotice}`);
+    }
     console.log(`Product : ${acr.meta?.productName || '(unnamed)'} ${acr.meta?.productVersion || '(no version)'} [Edition: ${result.edition}]`);
     console.log(`Coverage: ${result.stats.presentRequired}/${result.stats.requiredTotal} required criteria (${result.stats.missingCount} missing, ${result.stats.duplicateIds.length} duplicate)`);
     console.log(`Score   : ${result.score}/100`);

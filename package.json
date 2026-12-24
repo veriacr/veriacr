@@ -1,7 +1,7 @@
 ﻿{
     "name":  "veriacr",
     "version":  "1.0.0",
-    "description":  "Evidence-first VPAT 2.5Rev \u0026 OpenACR procurement red-flag linter, Playwright axe-core WCAG 2.2 mapper, and multi-edition exporter (zero dependencies).",
+    "description":  "Evidence-first VPAT 2.5Rev \u0026 OpenACR procurement red-flag linter, Playwright axe-core WCAG 2.2 mapper, and multi-edition exporter (offline-first, self-contained CLI with vendored Mozilla PDF.js).",
     "type":  "module",
     "license":  "MIT",
     "bin":  {
@@ -10,6 +10,7 @@
     "files":  [
                   "bin/",
                   "site/core/",
+                  "site/vendor/pdfjs/",
                   "README.md",
                   "LICENSE"
               ],

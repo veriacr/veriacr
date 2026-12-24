@@ -286,21 +286,67 @@ await test('A15: 50 Deterministic Seeded Mutations all obey strict Score & Verdi
 });
 
 // ============================================================
-// A16: Real-World Edge Cases (Truncated PDF Zlib Stream, Garbled CMap, Summary-Col DOCX)
+// A16: Real-World PDF.js Edge Cases (Corrupt PDF, Image-Only PDF, Centered Headers & Multi-Line AT Methods)
 // ============================================================
-await test('A16: parsePdfVpat survives truncated zlib streams and flags garbled CMap PDFs cleanly', async () => {
-  const truncatedZlibPdf = new TextEncoder().encode(
-    '%PDF-1.4\n1 0 obj\n<< /Length 8 /Filter /FlateDecode >>\nstream\n\x78\x9c\x03\x00\x00\x00\x00\x01\nendstream\nendobj\n' +
-    '2 0 obj\n<< /Length 300 >>\nstream\nBT (VPAT 2.5 Report) Tj 0 -14 Td (1.1.1 Non-text Content Supports Alt tags verified.) Tj 0 -14 Td ' +
-    '(1.2.1 Audio-only Not Applicable No audio content.) Tj 0 -14 Td (1.3.1 Info Supports Landmarks verified.) Tj ET\nendstream\nendobj\n'
-  );
-  const parsed = await parsePdfVpat(truncatedZlibPdf, 'truncated-stream.pdf');
-  assert.equal(parsed.entries.length, 3);
+await test('A16: parsePdfVpat handles corrupt/image-only PDFs cleanly and parses centered-header multi-line AT PDFs without false positives', async () => {
+  const corruptPdf = new TextEncoder().encode('%PDF-1.4\n1 0 obj\n<< /Length 8 /Filter /FlateDecode >>\nstream\nXXXX\nendstream\nendobj\n');
+  await assert.rejects(() => parsePdfVpat(corruptPdf, 'corrupt.pdf'), /Could not open PDF via PDF\.js/i);
 
-  const garbledPdf = new TextEncoder().encode(
-    '%PDF-1.4\n1 0 obj\n<< /Length 280 >>\nstream\nBT (' + '!@#$%^&*()_+'.repeat(25) + ') Tj ET\nendstream\nendobj\n'
-  );
-  await assert.rejects(() => parsePdfVpat(garbledPdf, 'garbled.pdf'), /custom font glyph encoding/i);
+  // Build valid minimal spec-compliant PDF with 0 table rows (simulating scanned image-only PDF)
+  const buildPdf = (ops) => {
+    const data = Buffer.from(ops, 'latin1');
+    const objs = [
+      Buffer.from('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n', 'latin1'),
+      Buffer.from('2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n', 'latin1'),
+      Buffer.from('3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 800 600] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n', 'latin1'),
+      Buffer.from('4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n', 'latin1'),
+      Buffer.concat([Buffer.from(`5 0 obj\n<< /Length ${data.length} >>\nstream\n`, 'latin1'), data, Buffer.from('\nendstream\nendobj\n', 'latin1')]),
+    ];
+    const parts = [Buffer.from('%PDF-1.4\n', 'latin1')];
+    let pos = parts[0].length;
+    const offsets = [0];
+    for (const o of objs) { offsets.push(pos); parts.push(o); pos += o.length; }
+    let xref = `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+    for (let i = 1; i <= objs.length; i++) xref += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+    parts.push(Buffer.from(xref + `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${pos}\n%%EOF\n`, 'latin1'));
+    return Buffer.concat(parts);
+  };
+
+  const scannedPdf = buildPdf('BT /F1 10 Tf 40 500 Td (Scanned Cover Page Only) Tj ET');
+  await assert.rejects(() => parsePdfVpat(scannedPdf, 'scanned.pdf'), /Could not extract structured VPAT criteria rows/i);
+
+  // Multi-line Evaluation Methods with AT on line 2 + centered headers + UTC Month-Year date + Desktop IDE 2.4.2 N/A
+  const realLayoutOps = [
+    'BT', '/F1 10 Tf',
+    '1 0 0 1 36 560 Tm (Name of Product/Version: Studio Desktop IDE 2026.1) Tj',
+    '1 0 0 1 36 544 Tm (Report Date: November 2025) Tj',
+    '1 0 0 1 36 528 Tm (Evaluation Methods Used: Combination of automated axe-core and manual testing against applicable) Tj',
+    '1 0 0 1 36 512 Tm (WCAG 2.1 criteria using NVDA 2025 with Chrome and VoiceOver on macOS.) Tj',
+    '1 0 0 1 36 492 Tm (Web Content Accessibility Guidelines 2.1 Level A \\(Yes\\) Level AA \\(Yes\\)) Tj',
+    '1 0 0 1 36 478 Tm (Web Content Accessibility Guidelines 2.2 Level A \\(No\\) Level AA \\(No\\)) Tj',
+    '1 0 0 1 120 450 Tm (Criteria) Tj',
+    '1 0 0 1 340 450 Tm (Conformance Level) Tj',
+    '1 0 0 1 540 450 Tm (Remarks and Explanations) Tj',
+    '1 0 0 1 36 420 Tm (1.1.1 Non-text Content) Tj',
+    '1 0 0 1 350 420 Tm (Supports) Tj',
+    '1 0 0 1 480 420 Tm (All icons provide descriptive accessible names.) Tj',
+    '1 0 0 1 36 400 Tm (2.4.2 Page Titled) Tj',
+    '1 0 0 1 350 400 Tm (Not Applicable) Tj',
+    '1 0 0 1 480 400 Tm (Non-web desktop IDE software under Section 508 E207.2.) Tj',
+    '1 0 0 1 36 380 Tm (4.1.2 Name, Role, Value) Tj',
+    '1 0 0 1 350 380 Tm (Supports) Tj',
+    '1 0 0 1 480 380 Tm (All custom toolbar controls expose ARIA roles.) Tj',
+    'ET',
+  ].join('\n');
+  const parsed = await parsePdfVpat(buildPdf(realLayoutOps), 'desktop-ide.pdf');
+  assert.equal(parsed.meta.reportDate, '2025-11-01');
+  assert.equal(parsed.meta.wcagVersion, '2.1');
+  assert.ok(/NVDA.*VoiceOver/i.test(parsed.meta.evaluationMethods.join(' ')));
+  assert.equal(parsed.entries.length, 3);
+  assert.ok(parsed.entries[0].remarks.includes('descriptive accessible names'));
+  const lint = lintACR(parsed, null, '2026-12-24');
+  assert.ok(!lint.findings.some((f) => f.ruleId === 'RF-05'), 'Multi-line NVDA/VoiceOver Evaluation Methods false-triggered RF-05!');
+  assert.ok(!lint.findings.some((f) => f.ruleId === 'RF-04'), 'Non-web desktop IDE 2.4.2 N/A false-triggered RF-04!');
 });
 
 await test('A17: parseDocxVpat skips summary-only Level table when full Remarks table exists', async () => {

@@ -635,7 +635,11 @@ export function lintACR(acr, axeJson = null, referenceDateStr = null, options = 
     }
 
     // RF-04: Misused "Not Applicable" on Core Web UI Criteria
-    if (conf === 'Not Applicable' && CORE_WEB_CRITERIA.has(id)) {
+    // Respect Section 508 E207.2 exception: 2.4.2 (Page Titled) & 2.4.5 (Multiple Ways) are N/A for non-web desktop software.
+    const isDesktopNonWeb = /\b(desktop|ide|editor|non-web\s+software|wpf|native\s+app|windows\s+app|macos\s+app)\b/i.test(
+      `${meta.productName || ''} ${meta.productDescription || ''} ${remarks}`
+    );
+    if (conf === 'Not Applicable' && CORE_WEB_CRITERIA.has(id) && !(isDesktopNonWeb && (id === '2.4.2' || id === '2.4.5'))) {
       coreNaViolations.push(id);
       add(
         'RF-04',
@@ -643,7 +647,7 @@ export function lintACR(acr, axeJson = null, referenceDateStr = null, options = 
         `Suspicious "Not Applicable" on Core Web Criterion ${id}`,
         `${id} (${sc?.name || ''}) applies to virtually every interactive web application. Marking it N/A triggers immediate buyer skepticism.`,
         id,
-        'Verify whether this criterion genuinely cannot apply (e.g., pure headless API) or re-evaluate properly.'
+        'Verify whether this criterion genuinely cannot apply (e.g., pure headless API or non-web desktop software) or re-evaluate properly.'
       );
     }
 
