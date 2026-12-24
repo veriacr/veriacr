@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WCAG_CRITERIA } from '../site/core/catalog.mjs';
 import { lintACR, diffACRs } from '../site/core/engine.mjs';
-import { parseDocxVpat, parseOpenAcrYaml } from '../site/core/importers.mjs';
+import { parseDocxVpat, parseOpenAcrYaml, parsePdfVpat } from '../site/core/importers.mjs';
 import { exportDocxBytes, exportAccessibleHtml } from '../site/core/exporters.mjs';
 
 const WCAG_IDS = new Set(WCAG_CRITERIA.map((c) => c.id));
@@ -283,6 +283,75 @@ await test('A15: 50 Deterministic Seeded Mutations all obey strict Score & Verdi
     assertInvariants(res, `A15-mut-${i}-mode-${mode}`);
     assert.ok(res.score < 100, `Mutation ${i} (mode ${mode}) unexpectedly scored 100!`);
   }
+});
+
+// ============================================================
+// A16: Real-World Edge Cases (Truncated PDF Zlib Stream, Garbled CMap, Summary-Col DOCX)
+// ============================================================
+await test('A16: parsePdfVpat survives truncated zlib streams and flags garbled CMap PDFs cleanly', async () => {
+  const truncatedZlibPdf = new TextEncoder().encode(
+    '%PDF-1.4\n1 0 obj\n<< /Length 8 /Filter /FlateDecode >>\nstream\n\x78\x9c\x03\x00\x00\x00\x00\x01\nendstream\nendobj\n' +
+    '2 0 obj\n<< /Length 300 >>\nstream\nBT (VPAT 2.5 Report) Tj 0 -14 Td (1.1.1 Non-text Content Supports Alt tags verified.) Tj 0 -14 Td ' +
+    '(1.2.1 Audio-only Not Applicable No audio content.) Tj 0 -14 Td (1.3.1 Info Supports Landmarks verified.) Tj ET\nendstream\nendobj\n'
+  );
+  const parsed = await parsePdfVpat(truncatedZlibPdf, 'truncated-stream.pdf');
+  assert.equal(parsed.entries.length, 3);
+
+  const garbledPdf = new TextEncoder().encode(
+    '%PDF-1.4\n1 0 obj\n<< /Length 280 >>\nstream\nBT (' + '!@#$%^&*()_+'.repeat(25) + ') Tj ET\nendstream\nendobj\n'
+  );
+  await assert.rejects(() => parsePdfVpat(garbledPdf, 'garbled.pdf'), /custom font glyph encoding/i);
+});
+
+await test('A17: parseDocxVpat skips summary-only Level table when full Remarks table exists', async () => {
+  const summaryTable =
+    '<w:tbl>' +
+    '<w:tr><w:tc><w:p><w:t>WCAG Criterion</w:t></w:p></w:tc><w:tc><w:p><w:t>Level</w:t></w:p></w:tc><w:tc><w:p><w:t>Evaluation</w:t></w:p></w:tc></w:tr>' +
+    '<w:tr><w:tc><w:p><w:t>1.1.1 Non-text Content</w:t></w:p></w:tc><w:tc><w:p><w:t>A</w:t></w:p></w:tc><w:tc><w:p><w:t>Partially Supports</w:t></w:p></w:tc></w:tr>' +
+    '</w:tbl>';
+  const fullTable =
+    '<w:tbl>' +
+    '<w:tr><w:tc><w:p><w:t>Criteria</w:t></w:p></w:tc><w:tc><w:p><w:t>Conformance Level</w:t></w:p></w:tc><w:tc><w:p><w:t>Remarks and Explanations</w:t></w:p></w:tc></w:tr>' +
+    '<w:tr><w:tc><w:p><w:t>1.1.1 Non-text Content</w:t></w:p></w:tc><w:tc><w:p><w:t>Partially Supports</w:t></w:p></w:tc><w:tc><w:p><w:t>Charts missing alt; Target Fix: 2027-Q1.</w:t></w:p></w:tc></w:tr>' +
+    '</w:tbl>';
+  const xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${summaryTable}${fullTable}</w:body></w:document>`;
+  const data = new TextEncoder().encode(xml);
+  const name = new TextEncoder().encode('word/document.xml');
+  // minimal STORE zip builder
+  const lh = new Uint8Array(30 + name.length);
+  const lv = new DataView(lh.buffer);
+  lv.setUint32(0, 0x04034b50, true);
+  lv.setUint16(4, 20, true);
+  lv.setUint32(18, data.length, true);
+  lv.setUint32(22, data.length, true);
+  lv.setUint16(26, name.length, true);
+  lh.set(name, 30);
+  const cd = new Uint8Array(46 + name.length);
+  const cv = new DataView(cd.buffer);
+  cv.setUint32(0, 0x02014b50, true);
+  cv.setUint16(4, 20, true);
+  cv.setUint16(6, 20, true);
+  cv.setUint32(20, data.length, true);
+  cv.setUint32(24, data.length, true);
+  cv.setUint16(28, name.length, true);
+  cd.set(name, 46);
+  const cdOffset = lh.length + data.length;
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, 1, true);
+  ev.setUint16(10, 1, true);
+  ev.setUint32(12, cd.length, true);
+  ev.setUint32(16, cdOffset, true);
+  const zip = new Uint8Array(cdOffset + cd.length + 22);
+  zip.set(lh, 0);
+  zip.set(data, lh.length);
+  zip.set(cd, cdOffset);
+  zip.set(eocd, cdOffset + cd.length);
+
+  const parsed = await parseDocxVpat(zip, 'clinical-style.docx');
+  assert.equal(parsed.entries.length, 1);
+  assert.equal(parsed.entries[0].conformance, 'Partially Supports');
 });
 
 console.log(`\nAll ${passed} Adversarial & Invariant QA tests passed.\n`);

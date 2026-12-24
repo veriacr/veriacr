@@ -24,15 +24,21 @@ function decodeXmlEntities(str) {
     .replace(/\u00a0/g, ' ');
 }
 
-async function inflateRaw(compressedBytes) {
+async function decompressStreamBytes(format, compressedBytes) {
   if (typeof DecompressionStream === 'undefined') {
-    throw new Error('DecompressionStream is required to read compressed .docx files.');
+    throw new Error('DecompressionStream is required to decompress files.');
   }
-  const ds = new DecompressionStream('deflate-raw');
+  const ds = new DecompressionStream(format);
   const writer = ds.writable.getWriter();
-  writer.write(compressedBytes);
-  writer.close();
   const reader = ds.readable.getReader();
+
+  // Await writer and reader concurrently so truncated zlib streams never trigger unhandled rejections in Node.
+  const writePromise = (async () => {
+    await writer.write(compressedBytes);
+    await writer.close();
+  })();
+  writePromise.catch(() => {});
+
   const chunks = [];
   let total = 0;
   while (true) {
@@ -41,6 +47,8 @@ async function inflateRaw(compressedBytes) {
     chunks.push(value);
     total += value.byteLength;
   }
+  await writePromise;
+
   const out = new Uint8Array(total);
   let offset = 0;
   for (const c of chunks) {
@@ -48,6 +56,10 @@ async function inflateRaw(compressedBytes) {
     offset += c.byteLength;
   }
   return out;
+}
+
+async function inflateRaw(compressedBytes) {
+  return decompressStreamBytes('deflate-raw', compressedBytes);
 }
 
 export async function extractZipEntry(bufferOrBytes, targetName) {
@@ -303,13 +315,26 @@ export async function parseDocxVpat(bufferOrBytes, filename = 'uploaded-vpat.doc
   let saw508 = false;
   let sawEu = false;
 
+  const hasFullRemarksTable = tables.some((t) =>
+    (t[0] || []).some((h) => /remark|explanation/i.test(String(h || '')))
+  );
+
   for (const rows of tables) {
-    // Skip Remediation Roadmap summary table so its rows aren't double-counted as duplicate criteria!
-    const headerCells = (rows[0] || []).map((c) => c.toLowerCase());
+    // Skip Remediation Roadmap or Conformance Summary-only tables so they aren't double-counted as duplicates!
+    const headerCells = (rows[0] || []).map((c) => c.toLowerCase().trim());
     const isRoadmapTable =
       headerCells.some((h) => h.includes('target date')) &&
       headerCells.some((h) => h.includes('ticket') || h.includes('workaround'));
     if (isRoadmapTable) continue;
+
+    const hasRemarksCol = headerCells.some((h) => h.includes('remark') || h.includes('explanation'));
+    const levelColIdx = headerCells.findIndex((h) => h === 'level' || h.includes('wcag level'));
+    const evalColIdx = headerCells.findIndex((h) => h.includes('conformance') || h.includes('evaluation'));
+    if (levelColIdx === 1 && evalColIdx >= 2 && !hasRemarksCol && hasFullRemarksTable) {
+      continue;
+    }
+    const confCol = evalColIdx >= 1 ? evalColIdx : 1;
+    const remCol = confCol + 1;
 
     for (const cells of rows) {
       if (cells.length === 2) {
@@ -345,8 +370,8 @@ export async function parseDocxVpat(bufferOrBytes, filename = 'uploaded-vpat.doc
         if (/^(302|602|603)\./.test(criterionId)) saw508 = true;
         if (/^12\./.test(criterionId)) sawEu = true;
 
-        const conformance = normalizeConformanceFromCell(cells[1]);
-        const remarks = (cells[2] || '').trim();
+        const conformance = normalizeConformanceFromCell(cells[confCol]);
+        const remarks = (cells[remCol] || '').trim();
         const remediation = parseRemediationInline(remarks);
 
         parsedEntries.push({
@@ -741,29 +766,7 @@ export function parseOpenAcrYaml(yamlText, filename = 'uploaded-openacr.yaml') {
 // 3. Browser-Local PDF VPAT Text Parser (Zero Dependencies)
 // ============================================================
 async function inflateZlib(compressedBytes) {
-  if (typeof DecompressionStream === 'undefined') {
-    throw new Error('DecompressionStream is required to inspect compressed PDFs.');
-  }
-  const ds = new DecompressionStream('deflate');
-  const writer = ds.writable.getWriter();
-  writer.write(compressedBytes);
-  writer.close();
-  const reader = ds.readable.getReader();
-  const chunks = [];
-  let total = 0;
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    total += value.byteLength;
-  }
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const c of chunks) {
-    out.set(c, offset);
-    offset += c.byteLength;
-  }
-  return out;
+  return decompressStreamBytes('deflate', compressedBytes);
 }
 
 function decodePdfLiteralString(raw) {
@@ -921,7 +924,9 @@ export async function parsePdfVpat(bufferOrBytes, filename = 'uploaded-vpat.pdf'
 
     const eIdx = indexOfAscii(bytes, 'endstream', dataStart);
     if (eIdx === -1) break;
-    const dictSlice = latin1.decode(bytes.subarray(Math.max(0, sIdx - 500), sIdx));
+    const rawWindow = latin1.decode(bytes.subarray(Math.max(0, sIdx - 500), sIdx));
+    const dictStart = rawWindow.lastIndexOf('<<');
+    const dictSlice = dictStart !== -1 ? rawWindow.slice(dictStart) : rawWindow;
     pos = eIdx + 9;
     if (/\/Subtype\s*\/Image\b/i.test(dictSlice)) continue;
 
@@ -1005,12 +1010,22 @@ export async function parsePdfVpat(bufferOrBytes, filename = 'uploaded-vpat.pdf'
   let sawEu = false;
 
   for (let i = 0; i < textLines.length; i++) {
-    const critId = extractCriterionId(textLines[i]);
+    const line = textLines[i];
+    const critId = extractCriterionId(line);
     if (!critId) continue;
+
+    // Avoid treating inline cross-references inside remarks (e.g. "See 602.3", "12.1.2 Electronic Docs :") as separate criterion rows.
+    const prevLine = i > 0 ? textLines[i - 1] : '';
+    const isCrossRefStyle =
+      /^(602|603|12)\./.test(critId) &&
+      (/\b(?:see|applies to|electronic docs?|authoring|section)\b[:\s]*$/i.test(prevLine) ||
+        /^[\d.]+[\s,;:]*$/i.test(line));
+    if (isCrossRefStyle && parsedEntries.length > 0) continue;
+
     if (/^(302|602|603)\./.test(critId)) saw508 = true;
     if (/^12\./.test(critId)) sawEu = true;
 
-    let chunk = textLines[i];
+    let chunk = line;
     let j = i + 1;
     while (j < textLines.length && j <= i + 4 && !extractCriterionId(textLines[j])) {
       chunk += ' ' + textLines[j];
@@ -1032,8 +1047,9 @@ export async function parsePdfVpat(bufferOrBytes, filename = 'uploaded-vpat.pdf'
     i = j - 1;
   }
 
-  if (parsedEntries.length < 3 && fullText.length < 200) {
-    throw new Error('Could not extract readable VPAT text from this PDF (likely scanned images or custom font glyph encoding). Export or save as Word .docx or OpenACR .yaml for exact auditing.');
+  const hasReadableVpatKeywords = /\b(VPAT|Accessibility Conformance Report|Conformance Level|Section 508|EN 301 549|WCAG)\b/i.test(fullText);
+  if (parsedEntries.length < 3 && (fullText.length < 200 || !hasReadableVpatKeywords)) {
+    throw new Error('Could not extract readable VPAT text from this PDF (likely scanned images or custom font glyph encoding without standard Unicode mapping). Export or save as Word .docx or OpenACR .yaml for exact auditing.');
   }
 
   if (saw508 && sawEu) meta.edition = 'INT';
