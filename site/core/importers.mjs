@@ -8,7 +8,12 @@
  * can detect empty tables, missing required criteria, and duplicate/conflicting rows accurately.
  */
 
-import { ALL_CRITERIA_MAP } from './catalog.mjs';
+import {
+  ALL_CRITERIA_MAP,
+  HEADING_PLACEHOLDER_PATTERN,
+  OFFICIAL_CROSS_REFERENCE_PATTERN,
+  isRecognizedOutOfSubsetCriterionId,
+} from './catalog.mjs';
 
 const TEXT_DECODER = new TextDecoder('utf-8');
 
@@ -174,30 +179,156 @@ function parseDocxTablesAndParagraphs(docXml) {
   return { tables, topParagraphs };
 }
 
-function normalizeConformanceFromCell(rawCell) {
-  const text = String(rawCell || '').trim();
-  if (!text) return '';
+function parseConformanceCell(rawCell, { preserveNA = true } = {}) {
+  const raw = String(rawCell || '').replace(/\u0000/g, '').trim();
+  if (!raw) return { conformance: '', rawConformance: '', scopeRatings: [] };
 
-  const webLine = text
-    .split(/\r?\n/)
-    .find((l) => /^web\s*:/i.test(l.trim()));
-  const target = webLine ? webLine.replace(/^web\s*:/i, '').trim() : text.split(/\r?\n/)[0].trim();
+  const collapsed = raw.replace(/\s+/g, ' ').trim();
+  const seeWcagIfNoteMatch = /^(See\s+WCAG\s+2\.(?:0|1|2|x)\s+section)\s*\(If\b[^)]*\)$/i.exec(collapsed);
+  if (seeWcagIfNoteMatch) {
+    return { conformance: seeWcagIfNoteMatch[1], rawConformance: collapsed, scopeRatings: [] };
+  }
+  if (
+    OFFICIAL_CROSS_REFERENCE_PATTERN.test(collapsed) ||
+    HEADING_PLACEHOLDER_PATTERN.test(collapsed) ||
+    /^See\s+WCAG\s+2\.(?:0|1|2|x)(?:\s+section)?\b/i.test(collapsed)
+  ) {
+    return { conformance: collapsed, rawConformance: collapsed, scopeRatings: [] };
+  }
 
-  const lower = target.toLowerCase();
-  if (lower === 'supports') return 'Supports';
-  if (lower === 'partially supports') return 'Partially Supports';
-  if (lower === 'does not support') return 'Does Not Support';
-  if (lower === 'not applicable' || lower === 'n/a') return target === 'N/A' ? 'N/A' : 'Not Applicable';
-  if (lower === 'not evaluated') return 'Not Evaluated';
-  return target;
+  const normalizeSingleToken = (val) => {
+    const clean = String(val || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return '';
+    const seeMatch = /^(See\s+WCAG\s+2\.(?:0|1|2|x)\s+section)\s*\(If\b[^)]*\)$/i.exec(clean);
+    if (seeMatch) return seeMatch[1];
+    if (
+      OFFICIAL_CROSS_REFERENCE_PATTERN.test(clean) ||
+      HEADING_PLACEHOLDER_PATTERN.test(clean) ||
+      /^See\s+WCAG\s+2\.(?:0|1|2|x)(?:\s+section)?\b/i.test(clean)
+    ) {
+      return clean;
+    }
+
+    const rx =
+      /(?:\bDoes\s*Not\s*Supports?(?:ed)?\b|\bNot\s+Supports?(?:ed)?\b|\bPartially\s*Supports?(?:ed)?\b|\bSupports?\s*\(\s*with\s+exceptions?\s*\)|\bSupports?\s+with\s+exceptions?\b|\bNot\s*Applicable\b|\bNot\s*Evaluated\b|\bSupports?\b|\bSupported\b|\bN\s*\/\s*A\b)/gi;
+    const mapped = [];
+    let m;
+    while ((m = rx.exec(clean)) !== null) {
+      const low = m[0].replace(/\s+/g, ' ').toLowerCase();
+      if (low.startsWith('does not support') || low.startsWith('not support')) mapped.push('Does Not Support');
+      else if (low.startsWith('partially support') || low.includes('exception')) mapped.push('Partially Supports');
+      else if (low === 'not applicable') mapped.push('Not Applicable');
+      else if (low === 'not evaluated') mapped.push('Not Evaluated');
+      else if (/^n\s*\/\s*a$/.test(low)) mapped.push(preserveNA ? 'N/A' : 'Not Applicable');
+      else if (low.startsWith('support')) mapped.push('Supports');
+    }
+    if (mapped.length > 0) return worstConformance(mapped);
+    return clean;
+  };
+
+  const scopeRx =
+    /(?:^|(?<=[\s:]))(Web(?:\s+(?:Content|App(?:lication)?))?|Software|Desktop(?:\s+App(?:lication)?)?|Mobile(?:\s+App(?:lication)?)?|Electronic\s+Doc(?:ument)?s?|Closed(?:\s+Functionality(?:\s+Products?|\s+Software)?)?|Open\s+Functionality(?:\s+Software)?|Authoring\s+Tools?|Hardware)\s*:/gi;
+  const matches = [...raw.matchAll(scopeRx)];
+  if (matches.length > 0) {
+    const scopeRatings = [];
+    for (let i = 0; i < matches.length; i++) {
+      const m = matches[i];
+      const scope = m[1].replace(/\s+/g, ' ').trim();
+      const start = m.index + m[0].length;
+      const end = i + 1 < matches.length ? matches[i + 1].index : raw.length;
+      const slice = raw.slice(start, end).replace(/\s+/g, ' ').trim();
+      const conf = normalizeSingleToken(slice);
+      scopeRatings.push({ scope, conformance: conf, rawConformance: slice });
+    }
+    if (scopeRatings.length > 0) {
+      const evaluated = scopeRatings.map((s) => s.conformance).filter(Boolean);
+      const hasBlankScope = scopeRatings.some((s) => !s.conformance);
+      const nextConformance =
+        evaluated.length === 0 || (hasBlankScope && evaluated.every((c) => c === 'Not Evaluated'))
+          ? 'Needs Manual Review'
+          : worstConformance(evaluated);
+      return {
+        conformance: nextConformance,
+        rawConformance: collapsed,
+        scopeRatings,
+      };
+    }
+  }
+
+  const single = normalizeSingleToken(raw);
+  return { conformance: single, rawConformance: collapsed, scopeRatings: [] };
 }
 
-function extractCriterionId(firstCell) {
-  const s = String(firstCell || '').trim();
-  const m = /^(?:SC\s+)?(\d{1,3}\.\d{1,2}(?:\.\d{1,2})?)\b/i.exec(s);
+function normalizeConformanceFromCell(rawCell) {
+  return parseConformanceCell(rawCell, { preserveNA: true }).conformance;
+}
+
+const WCAG22_ONLY_IDS = new Set(['2.4.11', '2.5.7', '2.5.8', '3.2.6', '3.3.7', '3.3.8']);
+const WCAG21_ONLY_IDS = new Set(['1.3.4', '1.3.5', '1.4.10', '1.4.11', '1.4.12', '1.4.13', '2.1.4', '2.5.1', '2.5.2', '2.5.3', '2.5.4', '4.1.3']);
+
+function detectWcagVersionFromSources(headerText = '', entries = []) {
+  const txt = String(headerText || '').replace(
+    /\b(?:not|no|excluding|excludes?|does\s+not\s+(?:include|cover|claim))\s+(?:[a-z]+\s+){0,2}WCAG\s*2\.2\b/gi,
+    ''
+  );
+  const isPopulated = (e) => {
+    const c = String(e?.conformance || '').trim();
+    return Boolean(c && c !== 'Needs Manual Review');
+  };
+  const has22PopulatedRow = entries.some((e) => e && WCAG22_ONLY_IDS.has(String(e.criterionId ?? '').trim()) && isPopulated(e));
+  const has21PopulatedRow = entries.some((e) => e && WCAG21_ONLY_IDS.has(String(e.criterionId ?? '').trim()) && isPopulated(e));
+
+  const has22No = /Web\s+Content\s+Accessibility\s+Guidelines\s+2\.2[\s\S]{0,160}Level\s+A\s*[\(\-: ]*No\b/i.test(txt);
+  const has22Yes = /Web\s+Content\s+Accessibility\s+Guidelines\s+2\.2[\s\S]{0,160}Level\s+A\s*[\(\-: ]*Yes\b/i.test(txt);
+  const has21Yes = /Web\s+Content\s+Accessibility\s+Guidelines\s+2\.1[\s\S]{0,160}Level\s+A\s*[\(\-: ]*Yes\b/i.test(txt);
+  const has21No = /Web\s+Content\s+Accessibility\s+Guidelines\s+2\.1[\s\S]{0,160}Level\s+A\s*[\(\-: ]*No\b/i.test(txt);
+  const has20Yes = /Web\s+Content\s+Accessibility\s+Guidelines\s+2\.0[\s\S]{0,160}Level\s+A\s*[\(\-: ]*Yes\b/i.test(txt);
+
+  if (has22Yes) return '2.2';
+  if (!has22No && (has22PopulatedRow || /\bWCAG\s*2\.2\b/i.test(txt))) return '2.2';
+  if (has21Yes) return '2.1';
+  if (!has21No && (has21PopulatedRow || /\bWCAG\s*2\.1\b/i.test(txt))) return '2.1';
+  if (has20Yes || (/\bWCAG\s*2\.0\b/i.test(txt) && !/\bWCAG\s*2\.[12]\b/i.test(txt))) {
+    return '2.0';
+  }
+  if (!has21No && /\bVPAT[^\n]*2\.4\b/i.test(txt)) return '2.1';
+  return 'unknown';
+}
+
+function detectEditionFromSources(headerText = '', entries = []) {
+  const txt = String(headerText || '');
+  const has508Row = entries.some((e) => /^(?:302|4\d\d|50[1-4]|602|603|702)(?:\.|$)/.test(String(e?.criterionId || '').trim()));
+  const hasEuRow = entries.some((e) => /^(?:4\.2|[5-9]\.|10\.|11\.|12\.|13\.)/.test(String(e?.criterionId || '').trim()));
+  const has508No = /\bRevised\s+Section\s+508[\s\S]{0,160}\bNo\b/i.test(txt);
+  const hasEuNo = /\bEN\s*301\s*549[\s\S]{0,160}\bNo\b/i.test(txt);
+  const has508Hdr = !has508No && /\bRevised\s+Section\s+508\s+Edition\b|Revised\s+Section\s+508[^\n]{0,80}\(Yes\)/i.test(txt);
+  const hasEuHdr = !hasEuNo && /\b(?:EU|EN\s*301\s*549)\s+Edition\b|EN\s*301\s*549[^\n]{0,80}\(Yes\)/i.test(txt);
+  const hasIntHdr = /\bInternational\s+Edition\b/i.test(txt);
+
+  if ((has508Row || has508Hdr) && (hasEuRow || hasEuHdr)) return 'INT';
+  if (hasIntHdr && (has508Row || hasEuRow)) return 'INT';
+  if (has508Row || has508Hdr) return '508';
+  if (hasEuRow || hasEuHdr) return 'EU';
+  if (hasIntHdr) return (has508No || (entries.length > 0 && !has508Row && !hasEuRow)) ? 'WCAG' : 'INT';
+  return 'WCAG';
+}
+
+function extractCriterionId(firstCell, { allowOutOfSubset = false } = {}) {
+  const s = String(firstCell || '').trim().replace(/^(\d{1,3})\s*\.\s*(\d{1,2})(?:\s*\.\s*(\d{1,2}))?(?![\d.])/, (_, a, b, c) =>
+    c !== undefined ? `${a}.${b}.${c}` : `${a}.${b}`
+  );
+  const m = /^(?:SC\s+)?(\d{1,3}(?:\.\d{1,2}){0,5})(?![\d.])/i.exec(s);
   if (!m) return null;
   const candidate = m[1];
-  return ALL_CRITERIA_MAP.has(candidate) ? candidate : null;
+  if (ALL_CRITERIA_MAP.has(candidate)) return candidate;
+  if (allowOutOfSubset && isRecognizedOutOfSubsetCriterionId(candidate)) return candidate;
+  return null;
+}
+
+function extractAnyStandardId(firstCell) {
+  const s = String(firstCell || '').trim();
+  const m = /^(?:SC\s+)?(\d{1,3}\.\d{1,2}(?:\.\d{1,2}){0,4})(?![\d.])/i.exec(s);
+  return m ? m[1] : null;
 }
 
 function parseRemediationInline(remarksText) {
@@ -384,23 +515,29 @@ export async function parseDocxVpat(bufferOrBytes, filename = 'uploaded-vpat.doc
       }
 
       if (cells.length >= 3) {
-        const criterionId = extractCriterionId(cells[0]);
+        const criterionId = extractCriterionId(cells[0], { allowOutOfSubset: true });
         if (!criterionId) continue;
         if (/^(302|602|603)\./.test(criterionId)) saw508 = true;
         if (/^12\./.test(criterionId)) sawEu = true;
 
-        const conformance = normalizeConformanceFromCell(cells[confCol]);
+        const parsedConf = parseConformanceCell(cells[confCol], { preserveNA: true });
+        const conformance = parsedConf.conformance;
         const remarks = (cells[remCol] || '').trim();
         const remediation = parseRemediationInline(remarks);
 
-        parsedEntries.push({
+        const entry = {
           criterionId,
           conformance,
           remarks,
           remediation,
           autoEvidence: null,
           manualVerified: conformance !== 'Needs Manual Review' && conformance !== '',
-        });
+        };
+        if (parsedConf.scopeRatings.length > 0) entry.scopeRatings = parsedConf.scopeRatings;
+        if (parsedConf.rawConformance && parsedConf.rawConformance !== conformance) {
+          entry.rawConformance = parsedConf.rawConformance;
+        }
+        parsedEntries.push(entry);
       }
     }
   }
@@ -418,10 +555,9 @@ export async function parseDocxVpat(bufferOrBytes, filename = 'uploaded-vpat.doc
     }
   }
 
-  if (saw508 && sawEu) meta.edition = 'INT';
-  else if (saw508) meta.edition = '508';
-  else if (sawEu) meta.edition = 'EU';
-  else meta.edition = 'WCAG';
+  const docxMetaText = [topParagraphs.slice(0, 45).join('\n'), ...(tables[0] || []).flat(), meta.notes].join('\n');
+  meta.edition = detectEditionFromSources(docxMetaText, parsedEntries);
+  meta.wcagVersion = detectWcagVersionFromSources(docxMetaText, parsedEntries);
 
   const uniqueCount = new Set(parsedEntries.map((e) => e.criterionId)).size;
   const duplicates = summarizeDuplicates(parsedEntries);
@@ -488,7 +624,10 @@ function worstConformance(levels) {
   let bestRank = -1;
   for (const lvl of levels) {
     if (!lvl) continue;
-    const r = rank[lvl] ?? 3;
+    let r = rank[lvl];
+    if (r === undefined) {
+      r = /^(?:See\s+|Refer\s+to\s+|Heading\s+cell)/i.test(String(lvl).trim()) ? 0.5 : 3;
+    }
     if (r > bestRank) {
       bestRank = r;
       best = lvl;
@@ -539,6 +678,9 @@ export function parseOpenAcrYaml(yamlText, filename = 'uploaded-openacr.yaml') {
 
   const commitComponent = () => {
     if (!currentCrit || !currentComp) return;
+    if (currentComp.name && currentComp.name.toLowerCase() !== 'none' && !String(currentComp.conformance || '').trim()) {
+      currentCrit.hasBlankComponent = true;
+    }
     if (currentComp.conformance || currentComp.notes) {
       currentCrit.components.push(currentComp);
     }
@@ -574,7 +716,11 @@ export function parseOpenAcrYaml(yamlText, filename = 'uploaded-openacr.yaml') {
       }
     }
 
-    parsedEntries.push({
+    const hasBlankComp =
+      Boolean(currentCrit.hasBlankComponent) ||
+      (currentCrit.components.length > 0 &&
+        currentCrit.components.some((c) => c.name.toLowerCase() !== 'none' && !String(c.conformance || '').trim()));
+    const entry = {
       criterionId: id,
       conformance: finalConformance,
       remarks: finalRemarks,
@@ -584,8 +730,18 @@ export function parseOpenAcrYaml(yamlText, filename = 'uploaded-openacr.yaml') {
           ? currentCrit.remediation
           : null,
       autoEvidence: null,
-      manualVerified: Boolean(finalConformance && finalConformance !== 'Needs Manual Review'),
-    });
+      manualVerified: Boolean(finalConformance && finalConformance !== 'Needs Manual Review' && !hasBlankComp),
+    };
+    if (currentCrit.components.length > 1) {
+      const active = currentCrit.components.filter((c) => c.name.toLowerCase() !== 'none');
+      const pool = active.length ? active : currentCrit.components;
+      entry.scopeRatings = pool.map((c) => ({
+        scope: c.name,
+        conformance: c.conformance,
+        rawConformance: c.conformance,
+      }));
+    }
+    parsedEntries.push(entry);
     currentCrit = null;
     inRemediation = false;
   };
@@ -763,6 +919,9 @@ export function parseOpenAcrYaml(yamlText, filename = 'uploaded-openacr.yaml') {
     else if (sawEu) meta.edition = 'EU';
     else meta.edition = 'WCAG';
   }
+  if (!meta.wcagVersion) {
+    meta.wcagVersion = detectWcagVersionFromSources(yamlText.slice(0, 1200), parsedEntries);
+  }
 
   const uniqueCount = new Set(parsedEntries.filter((e) => ALL_CRITERIA_MAP.has(e.criterionId)).map((e) => e.criterionId)).size;
   const duplicates = summarizeDuplicates(parsedEntries);
@@ -820,23 +979,172 @@ function joinPdfLineItems(items) {
 }
 
 function normalizePdfConformanceCell(raw) {
-  const text = String(raw || '').replace(/\s+/g, ' ').trim();
-  if (!text) return '';
-  const m = /\b(Partially\s*Supports|Does\s*Not\s*Support|Not\s*Applicable|Not\s*Evaluated|Mostly\s*Compliant|Fully\s*Compliant|Supports|N\/A)\b/i.exec(text);
-  if (!m) return text;
-  const low = m[1].replace(/\s+/g, ' ').toLowerCase();
-  if (low === 'supports') return 'Supports';
-  if (low === 'partially supports') return 'Partially Supports';
-  if (low === 'does not support') return 'Does Not Support';
-  if (low === 'not applicable') return 'Not Applicable';
-  if (low === 'not evaluated') return 'Not Evaluated';
-  if (low === 'n/a') return 'N/A';
-  return m[1].trim();
+  return parseConformanceCell(raw, { preserveNA: true });
+}
+
+function multCtm(ctm, m) {
+  return [
+    m[0] * ctm[0] + m[1] * ctm[2],
+    m[0] * ctm[1] + m[1] * ctm[3],
+    m[2] * ctm[0] + m[3] * ctm[2],
+    m[2] * ctm[1] + m[3] * ctm[3],
+    m[4] * ctm[0] + m[5] * ctm[2] + ctm[4],
+    m[4] * ctm[1] + m[5] * ctm[3] + ctm[5],
+  ];
+}
+
+function applyCtm(ctm, x, y) {
+  return [ctm[0] * x + ctm[2] * y + ctm[4], ctm[1] * x + ctm[3] * y + ctm[5]];
+}
+
+async function extractPdfGridLines(page, pdfjsLib, pageWidth, pageHeight) {
+  const OPS = pdfjsLib.OPS || {};
+  let opList;
+  try {
+    opList = await page.getOperatorList();
+  } catch {
+    return { wideH: [], vEdges: [] };
+  }
+  const hSegs = [];
+  const vSegs = [];
+  let ctm = [1, 0, 0, 1, 0, 0];
+  const stack = [];
+
+  const pushRect = (x, y, w, h) => {
+    const [x1, y1] = applyCtm(ctm, x, y);
+    const [x2, y2] = applyCtm(ctm, x + w, y + h);
+    const xMin = Math.min(x1, x2);
+    const xMax = Math.max(x1, x2);
+    const yMin = Math.min(y1, y2);
+    const yMax = Math.max(y1, y2);
+    const bw = xMax - xMin;
+    const bh = yMax - yMin;
+    if (bw >= pageWidth * 0.96 && bh >= pageHeight * 0.96) return;
+    if (bh <= 3.5 && bw >= 20) {
+      hSegs.push({ y: (yMin + yMax) / 2, xMin, xMax });
+    } else if (bw <= 3.5 && bh >= 8) {
+      vSegs.push({ x: (xMin + xMax) / 2, yMin, yMax });
+    } else if (bw >= 20 && bh >= 8) {
+      hSegs.push({ y: yMax, xMin, xMax });
+      hSegs.push({ y: yMin, xMin, xMax });
+      vSegs.push({ x: xMin, yMin, yMax });
+      vSegs.push({ x: xMax, yMin, yMax });
+    }
+  };
+
+  const pushSeg = (ux1, uy1, ux2, uy2) => {
+    const [x1, y1] = applyCtm(ctm, ux1, uy1);
+    const [x2, y2] = applyCtm(ctm, ux2, uy2);
+    if (Math.abs(y1 - y2) <= 2.0 && Math.abs(x1 - x2) >= 20) {
+      hSegs.push({ y: (y1 + y2) / 2, xMin: Math.min(x1, x2), xMax: Math.max(x1, x2) });
+    } else if (Math.abs(x1 - x2) <= 2.0 && Math.abs(y1 - y2) >= 8) {
+      vSegs.push({ x: (x1 + x2) / 2, yMin: Math.min(y1, y2), yMax: Math.max(y1, y2) });
+    }
+  };
+
+  for (let i = 0; i < opList.fnArray.length; i++) {
+    const fn = opList.fnArray[i];
+    const args = opList.argsArray[i];
+    if (fn === OPS.save) {
+      stack.push([...ctm]);
+    } else if (fn === OPS.restore) {
+      if (stack.length > 0) ctm = stack.pop();
+    } else if (fn === OPS.transform && Array.isArray(args) && args.length >= 6) {
+      ctm = multCtm(ctm, args);
+    } else if (fn === OPS.rectangle && Array.isArray(args) && args.length >= 4) {
+      pushRect(args[0], args[1], args[2], args[3]);
+    } else if (fn === OPS.constructPath && Array.isArray(args)) {
+      const subOps = args[0] || [];
+      const coords = args[1] || [];
+      let k = 0;
+      let curX = 0;
+      let curY = 0;
+      let subX = 0;
+      let subY = 0;
+      for (const sop of subOps) {
+        if (sop === OPS.moveTo) {
+          curX = subX = coords[k++];
+          curY = subY = coords[k++];
+        } else if (sop === OPS.lineTo) {
+          const nx = coords[k++];
+          const ny = coords[k++];
+          pushSeg(curX, curY, nx, ny);
+          curX = nx;
+          curY = ny;
+        } else if (sop === OPS.curveTo) {
+          curX = coords[k + 4];
+          curY = coords[k + 5];
+          k += 6;
+        } else if (sop === OPS.curveTo2 || sop === OPS.curveTo3) {
+          curX = coords[k + 2];
+          curY = coords[k + 3];
+          k += 4;
+        } else if (sop === OPS.closePath) {
+          pushSeg(curX, curY, subX, subY);
+          curX = subX;
+          curY = subY;
+        } else if (sop === OPS.rectangle) {
+          pushRect(coords[k++], coords[k++], coords[k++], coords[k++]);
+        }
+      }
+    }
+  }
+
+  const wideMinSpan = Math.max(240, pageWidth * 0.45);
+  const hByY = [];
+  for (const s of [...hSegs].sort((a, b) => b.y - a.y || a.xMin - b.xMin)) {
+    const grp = hByY.find((g) => Math.abs(g.y - s.y) <= 2.5);
+    if (grp) {
+      grp.segs.push(s);
+    } else {
+      hByY.push({ y: s.y, segs: [s] });
+    }
+  }
+
+  const wideH = [];
+  for (const grp of hByY) {
+    const sorted = grp.segs.sort((a, b) => a.xMin - b.xMin);
+    let maxMergedSpan = 0;
+    let curMin = sorted[0].xMin;
+    let curMax = sorted[0].xMax;
+    for (let j = 1; j < sorted.length; j++) {
+      if (sorted[j].xMin <= curMax + 10) {
+        curMax = Math.max(curMax, sorted[j].xMax);
+      } else {
+        maxMergedSpan = Math.max(maxMergedSpan, curMax - curMin);
+        curMin = sorted[j].xMin;
+        curMax = sorted[j].xMax;
+      }
+    }
+    maxMergedSpan = Math.max(maxMergedSpan, curMax - curMin);
+    if (maxMergedSpan >= wideMinSpan) {
+      const prev = wideH[wideH.length - 1];
+      if (prev === undefined || Math.abs(prev - grp.y) > 3.0) {
+        wideH.push(grp.y);
+      }
+    }
+  }
+
+  const vClusters = [];
+  for (const s of vSegs.sort((a, b) => a.x - b.x)) {
+    const last = vClusters[vClusters.length - 1];
+    if (last && Math.abs(last.x - s.x) <= 2.5) {
+      last.span += Math.max(0, s.yMax - s.yMin);
+      last.x = (last.x * last.count + s.x) / (last.count + 1);
+      last.count++;
+    } else {
+      vClusters.push({ x: s.x, span: Math.max(0, s.yMax - s.yMin), count: 1 });
+    }
+  }
+  const vEdges = vClusters.filter((c) => c.span >= 32).map((c) => c.x);
+
+  return { wideH, vEdges };
 }
 
 /**
  * Parse a real PDF VPAT / ACR file locally without uploading bytes,
- * using vendored Mozilla PDF.js for accurate /ToUnicode CMap decoding and (x, y) table layout.
+ * using vendored Mozilla PDF.js for /ToUnicode CMap decoding, vector table grid borders,
+ * and per-page (x, y) column calibration offline.
  */
 export async function parsePdfVpat(bufferOrBytes, filename = 'uploaded-vpat.pdf') {
   const bytes = bufferOrBytes instanceof Uint8Array ? bufferOrBytes : new Uint8Array(bufferOrBytes);
@@ -855,40 +1163,57 @@ export async function parsePdfVpat(bufferOrBytes, filename = 'uploaded-vpat.pdf'
       useSystemFonts: true,
     });
     pdfDoc = await loadingTask.promise;
+
+    const pagesData = [];
+    const pageLines = [];
+    for (let p = 1; p <= pdfDoc.numPages; p++) {
+      const page = await pdfDoc.getPage(p);
+      const view = Array.isArray(page.view) && page.view.length >= 4 ? page.view : [0, 0, 612, 792];
+      const pageWidth = Math.abs(view[2] - view[0]) || 612;
+      const pageHeight = Math.abs(view[3] - view[1]) || 792;
+      const [tc, grid] = await Promise.all([
+        page.getTextContent(),
+        extractPdfGridLines(page, pdfjsLib, pageWidth, pageHeight),
+      ]);
+      const rawItems = [];
+      for (const it of tc.items) {
+        const cleanStr = String(it.str || '').replace(/\u0000/g, '');
+        if (!cleanStr.trim()) continue;
+        const x = it.transform[4];
+        const y = it.transform[5];
+        const h = Math.abs(it.transform[3]) || Math.abs(it.height) || 10;
+        const w = it.width || 0;
+        rawItems.push({ str: cleanStr, x, y, w, h });
+      }
+      rawItems.sort((a, b) => b.y - a.y || a.x - b.x);
+      const lines = [];
+      for (const it of rawItems) {
+        const last = lines[lines.length - 1];
+        if (last && Math.abs(last.y - it.y) <= Math.max(3.5, it.h * 0.45)) {
+          last.items.push(it);
+        } else {
+          lines.push({ page: p, y: it.y, items: [it] });
+        }
+      }
+      for (const ln of lines) {
+        ln.text = joinPdfLineItems(ln.items);
+        pageLines.push(ln);
+      }
+      pagesData.push({ page: p, width: pageWidth, height: pageHeight, lines, grid });
+    }
+
+    return finalizeParsedPdf({ pagesData, pageLines, filename });
   } catch (err) {
+    if (String(err?.message || '').startsWith('Could not extract structured')) {
+      throw err;
+    }
     throw new Error(
       `Could not open PDF via PDF.js (${err?.message || 'corrupt or encrypted PDF'}). Upload the source Word .docx or OpenACR .yaml for exact auditing.`
     );
   }
+}
 
-  const pageLines = [];
-  for (let p = 1; p <= pdfDoc.numPages; p++) {
-    const page = await pdfDoc.getPage(p);
-    const tc = await page.getTextContent();
-    const rawItems = [];
-    for (const it of tc.items) {
-      if (!it.str || !it.str.trim()) continue;
-      const x = it.transform[4];
-      const y = it.transform[5];
-      const h = Math.abs(it.transform[3]) || Math.abs(it.height) || 10;
-      const w = it.width || 0;
-      rawItems.push({ str: it.str, x, y, w, h });
-    }
-    rawItems.sort((a, b) => b.y - a.y || a.x - b.x);
-    const lines = [];
-    for (const it of rawItems) {
-      const last = lines[lines.length - 1];
-      if (last && Math.abs(last.y - it.y) <= Math.max(3.5, it.h * 0.45)) {
-        last.items.push(it);
-      } else {
-        lines.push({ page: p, y: it.y, items: [it] });
-      }
-    }
-    for (const ln of lines) {
-      ln.text = joinPdfLineItems(ln.items);
-      pageLines.push(ln);
-    }
-  }
+function finalizeParsedPdf({ pagesData, pageLines, filename }) {
 
   const isRunningChrome = (t) =>
     /^Page\s+\d+\s+of\s+\d+$/i.test(t) ||
@@ -899,35 +1224,112 @@ export async function parsePdfVpat(bufferOrBytes, filename = 'uploaded-vpat.pdf'
     /service marks of the Information Technology/i.test(t) ||
     /Level Access\s*\|\s*Client/i.test(t);
 
-  const isTableHeaderLine = (idx) => {
-    const ln = pageLines[idx];
+  const dynamicChromeSigs = new Set();
+  if (pagesData.length >= 4) {
+    const chromeCounts = new Map();
+    const minRepeat = Math.max(3, Math.floor(pagesData.length * 0.25));
+    for (const pd of pagesData) {
+      const h = pd.height || 792;
+      const topFloor = h - Math.max(70, Math.round(h * 0.11));
+      const botCeil = Math.max(105, Math.round(h * 0.175));
+      const seenOnPage = new Set();
+      for (const ln of pd.lines) {
+        if (!ln.text || (ln.y < topFloor && ln.y > botCeil)) continue;
+        if (/^(?:Criteria|Checkpoint|Success\s+Criterion)\b/i.test(ln.text)) continue;
+        if (/^(?:Supports|Partially|Does\s+Not|Not\b|Applicable|Evaluated|With\s+Exceptions?|See\s+WCAG|Web\s*:|Software\s*:|Closed\s*:|Authoring\s+Tool\s*:|Electronic\s+Docs\s*:)/i.test(ln.text.trim())) continue;
+        if (extractCriterionId(ln.text)) continue;
+        const sig = ln.text.replace(/\d+/g, '#').replace(/\s+/g, ' ').trim();
+        if (sig.length >= 25 && !seenOnPage.has(sig)) {
+          seenOnPage.add(sig);
+          chromeCounts.set(sig, (chromeCounts.get(sig) || 0) + 1);
+        }
+      }
+    }
+    for (const [sig, cnt] of chromeCounts) {
+      if (cnt >= minRepeat) dynamicChromeSigs.add(sig);
+    }
+  }
+  const isChromeLine = (ln, pageHeight = 792) => {
+    if (!ln || !ln.text) return true;
+    if (isRunningChrome(ln.text)) return true;
+    if (dynamicChromeSigs.size > 0) {
+      const h = pageHeight || 792;
+      const topFloor = h - Math.max(70, Math.round(h * 0.11));
+      const botCeil = Math.max(105, Math.round(h * 0.175));
+      if (ln.y >= topFloor || ln.y <= botCeil) {
+        const sig = ln.text.replace(/\d+/g, '#').replace(/\s+/g, ' ').trim();
+        if (dynamicChromeSigs.has(sig)) return true;
+      }
+    }
+    return false;
+  };
+
+  const isTableHeaderAt = (linesArr, idx) => {
+    const ln = linesArr[idx];
     if (!ln) return false;
-    const hasStandaloneCriteria = ln.items.some((it) => /^Criteria\b/i.test(it.str.trim()));
-    if (!hasStandaloneCriteria) return false;
-    const win = pageLines.slice(idx, idx + 3).map((l) => l.text).join(' ');
-    return /\b(Conformance|Evaluation|Remarks)\b/i.test(win);
+    const nextLn = linesArr[idx + 1];
+    const hasStandaloneCriteria = ln.items.some((it) =>
+      /^(?:Criteria|Checkpoint|Success\s+Criterion)\b/i.test(it.str.trim())
+    );
+    const hasJoinedHeaderCol = /^(?:WCAG\s+2\.\s*\d\s+(?:Checkpoint|Success\s+Criterion)|Criteria|Checkpoint)\b/i.test(
+      ln.text.trim()
+    );
+    const hasTwoLineCheckpoint =
+      /^WCAG\s+2\.\s*\d\b/i.test(ln.text.trim()) &&
+      Boolean(nextLn && /\bCheckpoint\b/i.test(nextLn.text));
+    if (!hasStandaloneCriteria && !hasJoinedHeaderCol && !hasTwoLineCheckpoint) return false;
+    const win = linesArr.slice(Math.max(0, idx - 1), idx + 3).map((l) => l.text).join(' ');
+    if (/\b(?:Level|WCAG\s+Level)\b/i.test(win) && /\bEvaluation\b/i.test(win) && !/\b(?:Remarks|Explanations?)\b/i.test(win)) {
+      return false;
+    }
+    return /\b(Conformance|Evaluation|Remarks|Explanations?)\b/i.test(win);
   };
 
   let firstTableIdx = -1;
   for (let i = 0; i < pageLines.length; i++) {
-    if (isTableHeaderLine(i)) {
+    if (isTableHeaderAt(pageLines, i)) {
       firstTableIdx = i;
       break;
     }
   }
   if (firstTableIdx === -1) firstTableIdx = Math.min(pageLines.length, 80);
 
+  const firstTablePage = pageLines[firstTableIdx]?.page || pagesData[0]?.page || 1;
+  const isInstructionPageText = (txt) =>
+    /\b(?:Table\s+Information\s+for\s+VPAT|This\s+section\s+provides\s+guidance|Essential\s+Requirements\s+and\s+Best\s+Practices|About\s+This\s+Document|How\s+to\s+Use\s+This\s+Template|Best\s+Practices\s+for\s+Authors|Report\s+Size:\s+To\s+reduce)\b/i.test(
+      txt
+    ) && !/\bName\s+of\s+Product(?:\s*[/&]\s*Version)?\s*[:|]/i.test(txt);
+
+  let lastGuidancePage = 0;
+  const skippedGuidancePages = new Set();
+  for (const pd of pagesData) {
+    if (pd.page > firstTablePage) break;
+    const pageTxt = pd.lines.map((l) => l.text).join('\n');
+    if (isInstructionPageText(pageTxt)) {
+      skippedGuidancePages.add(pd.page);
+      lastGuidancePage = Math.max(lastGuidancePage, pd.page);
+    }
+  }
+  for (const pd of pagesData) {
+    if (pd.page < lastGuidancePage) {
+      const pageTxt = pd.lines.map((l) => l.text).join('\n');
+      if (!/\bName\s+of\s+Product(?:\s*[/&]\s*Version)?\s*[:|]/i.test(pageTxt)) {
+        skippedGuidancePages.add(pd.page);
+      }
+    }
+  }
+
   const headerLines = pageLines
     .slice(0, firstTableIdx)
-    .map((l) => l.text)
-    .filter((t) => t && !isRunningChrome(t));
+    .filter((l) => l.text && !isRunningChrome(l.text) && !skippedGuidancePages.has(l.page))
+    .map((l) => l.text);
   const headerJoined = headerLines.join('\n');
 
   const sectionLabels = [
     { key: 'productNameRaw', rx: /^Name\s+of\s+Product(?:\s*[/&]\s*Version)?\s*[:|-]?\s*(.*)$/i },
     { key: 'reportDateRaw', rx: /^Report\s+Date\s*[:|-]?\s*(.*)$/i },
     { key: 'productDescription', rx: /^Product\s+Description\s*[:|-]?\s*(.*)$/i },
-    { key: 'vendorName', rx: /^(?:Vendor|Organization|Company)(?:\s*Name)?\s*[:|-]?\s*(.*)$/i },
+    { key: 'vendorName', rx: /^(?:Vendor|Organization|Company)(?:\s*Name)?\s*[:|]\s*(.*)$/i },
     { key: 'contactRaw', rx: /^Contact\s+Information\s*[:|-]?\s*(.*)$/i },
     { key: 'notes', rx: /^Notes\s*[:|-]?\s*(.*)$/i },
     { key: 'evalMethods', rx: /^Evaluation\s+Methods\s+Used\s*[:|-]?\s*(.*)$/i },
@@ -954,16 +1356,7 @@ export async function parsePdfVpat(bufferOrBytes, filename = 'uploaded-vpat.pdf'
     }
   }
 
-  // Detect WCAG 2.1 vs 2.2 accurately (respecting "WCAG 2.2 Level A (No)")
-  let wcagVersion = '2.2';
-  const has22No = /Web\s+Content\s+Accessibility\s+Guidelines\s+2\.2[\s\S]{0,140}Level\s+A\s*[\(\-: ]*No\b/i.test(headerJoined);
-  const has22Yes = /Web\s+Content\s+Accessibility\s+Guidelines\s+2\.2[\s\S]{0,140}Level\s+A\s*[\(\-: ]*Yes\b/i.test(headerJoined);
-  const has21Yes = /Web\s+Content\s+Accessibility\s+Guidelines\s+2\.1[\s\S]{0,140}Level\s+A\s*[\(\-: ]*Yes\b/i.test(headerJoined);
-  const has20Yes = /Web\s+Content\s+Accessibility\s+Guidelines\s+2\.0[\s\S]{0,140}Level\s+A\s*[\(\-: ]*Yes\b/i.test(headerJoined);
-  const explicit21Prose = /\bWCAG\s*2\.1\b/i.test(headerJoined) && !/\bWCAG\s*2\.2\b/i.test(headerJoined);
-  if (has22No || explicit21Prose || (!has22Yes && (has21Yes || has20Yes || /VPAT[^\n]*2\.4\b/i.test(headerJoined)))) {
-    wcagVersion = '2.1';
-  }
+  const wcagVersion = detectWcagVersionFromSources(headerJoined, []);
 
   const meta = {
     productName: '',
@@ -988,6 +1381,15 @@ export async function parsePdfVpat(bufferOrBytes, filename = 'uploaded-vpat.pdf'
   }
   const em = /[^\s@,;()]+@[^\s@,;()]+\.[^\s@,;()]+/.exec(blocks.contactRaw || headerJoined);
   if (em) meta.contactEmail = em[0];
+  if (!meta.vendorName && headerLines.length > 0) {
+    const titleLine = headerLines.find((l) => /Accessibility\s+Conformance\s+Report/i.test(l));
+    if (titleLine) {
+      const candidateVendor = titleLine.replace(/Accessibility\s+Conformance\s+Report.*$/i, '').trim();
+      if (candidateVendor && !/^\[?\s*(?:Company|Vendor|Organization)(?:\s+Name)?\s*\]?$/i.test(candidateVendor)) {
+        meta.vendorName = candidateVendor;
+      }
+    }
+  }
   if (!meta.vendorName && meta.contactEmail) {
     const dom = meta.contactEmail.split('@')[1] || '';
     const base = dom.split('.')[0] || '';
@@ -996,71 +1398,125 @@ export async function parsePdfVpat(bufferOrBytes, filename = 'uploaded-vpat.pdf'
     }
   }
   if (!meta.productName && headerLines[0]) {
-    meta.productName = headerLines[0].replace(/Accessibility Conformance Report/i, '').trim() || filename.replace(/\.pdf$/i, '');
+    const fallbackProd = headerLines[0].replace(/Accessibility Conformance Report/i, '').trim();
+    meta.productName = /^\[?\s*Company\s*\]?$/i.test(fallbackProd) ? filename.replace(/\.pdf$/i, '') : (fallbackProd || filename.replace(/\.pdf$/i, ''));
   }
 
-  // Self-calibrate column X boundaries from BOTH table headers and actual conformance values
-  const confHeaderStarts = [];
-  const confHeaderEnds = [];
-  const remHeaderStarts = [];
-  const statusStarts = [];
-  const statusEnds = [];
-  const statusExactRe = /^(Supports|Partially\s*Supports|Does\s*Not\s*Support|Not\s*Applicable|Not\s*Evaluated|Partially|Does\s*Not)$/i;
+  const statusExactRe =
+    /^(?:(?:Web|Software|Desktop(?:\s+App(?:lication)?)?|Mobile(?:\s+App(?:lication)?)?|Closed(?:\s+Functionality(?:\s+Products?|\s+Software)?)?|Open\s+Functionality(?:\s+Software)?|Authoring\s+Tools?|Electronic\s+Doc(?:ument)?s?)\s*:\s*)?(?:Supports(?:\s+with\s+exceptions?)?|Partially\s*Support(?:s|ed)?|Does\s*Not\s*Support(?:ed)?|Not\s*Applicable|Not\s*Evaluated|Partially|Does\s*Not)$/i;
+  const calibrateBoundsForLines = (linesArr, vEdges = [], prevBounds = null) => {
+    const confHeaderStarts = [];
+    const confHeaderEnds = [];
+    const remHeaderStarts = [];
 
-  for (let idx = firstTableIdx; idx < pageLines.length; idx++) {
-    const ln = pageLines[idx];
-    if (isTableHeaderLine(idx)) {
-      for (const l2 of pageLines.slice(idx, idx + 2)) {
-        for (const it of l2.items) {
-          const s = it.str.trim();
-          if (/^(?:Conformance|Evaluation)\b/i.test(s)) {
-            confHeaderStarts.push(it.x);
-            confHeaderEnds.push(it.x + it.w);
-          }
-          if (/^(?:Remarks|Explanations?)\b/i.test(s)) {
-            remHeaderStarts.push(it.x);
+    for (let idx = 0; idx < linesArr.length; idx++) {
+      const ln = linesArr[idx];
+      if (isTableHeaderAt(linesArr, idx)) {
+        for (const l2 of linesArr.slice(idx, idx + 2)) {
+          for (const it of l2.items) {
+            const s = it.str.trim();
+            if (/^(?:Conformance|Evaluation)\b/i.test(s)) {
+              confHeaderStarts.push(it.x);
+              confHeaderEnds.push(it.x + it.w);
+            }
+            if (/^(?:Remarks|Explanations?)\b/i.test(s)) {
+              remHeaderStarts.push(it.x);
+            }
           }
         }
       }
     }
-    const leftPrefix = joinPdfLineItems(ln.items.filter((it) => it.x < 190));
-    if (extractCriterionId(leftPrefix)) {
+
+    const remHeaderFloor = remHeaderStarts.length ? Math.min(...remHeaderStarts) - 6 : 510;
+    const confAnchorX = confHeaderStarts.length ? Math.min(...confHeaderStarts) : null;
+    const rawStatusItems = [];
+    for (let idx = 0; idx < linesArr.length; idx++) {
+      if (isTableHeaderAt(linesArr, idx)) continue;
+      const ln = linesArr[idx];
       for (const it of ln.items) {
-        if (it.x >= 150 && statusExactRe.test(it.str.trim())) {
-          statusStarts.push(it.x);
-          statusEnds.push(it.x + it.w);
+        const s = it.str.trim();
+        if (it.x >= 120 && it.x < remHeaderFloor && s.length <= 45 && statusExactRe.test(s)) {
+          rawStatusItems.push({ x: it.x, end: it.x + it.w });
         }
       }
     }
-  }
 
-  let defaultConfX = statusStarts.length
-    ? Math.min(...statusStarts) - 8
-    : confHeaderStarts.length
-      ? Math.min(...confHeaderStarts) - 10
-      : 210;
-  if (confHeaderStarts.length) {
-    defaultConfX = Math.min(defaultConfX, Math.min(...confHeaderStarts) - 8);
-  }
+    const leftClusterLimit =
+      rawStatusItems.length > 0 ? Math.min(...rawStatusItems.map((s) => s.x)) + 45 : Infinity;
+    const statusItems = rawStatusItems.filter(
+      (s) => s.x <= leftClusterLimit && (confAnchorX === null || s.x < confAnchorX + 95)
+    );
+    const statusStarts = statusItems.map((s) => s.x);
+    const statusEnds = statusItems.map((s) => s.end);
 
-  // Key geometry insight: "Remarks and Explanations" headers are often centered inside Column 2,
-  // while actual Remarks body text starts left-aligned just past the right edge of Column 1 ("Conformance Level").
-  const col1RightEdge = Math.max(
-    confHeaderEnds.length ? Math.max(...confHeaderEnds) : 0,
-    statusEnds.length ? Math.max(...statusEnds) : 0
-  );
-  const remHeaderMin = remHeaderStarts.length ? Math.min(...remHeaderStarts) - 8 : 0;
-  let defaultRemX =
-    col1RightEdge > defaultConfX + 40
-      ? remHeaderMin > col1RightEdge + 6
-        ? Math.min(col1RightEdge + 8, remHeaderMin)
-        : col1RightEdge + 8
-      : remHeaderMin > defaultConfX + 45
-        ? remHeaderMin
-        : defaultConfX + 115;
+    if (vEdges.length >= 2) {
+      const rightmostEdge = Math.max(...vEdges);
+      const minLeftStatus = statusStarts.length ? Math.min(...statusStarts) : Infinity;
+      const targetConfMax =
+        confAnchorX !== null
+          ? Math.min(confAnchorX, minLeftStatus) + 4
+          : Number.isFinite(minLeftStatus)
+            ? minLeftStatus + 4
+            : (prevBounds ? prevBounds.confX + 18 : 240);
+      const confCandidates = vEdges.filter((v) => v >= 110 && v <= targetConfMax);
+      if (confCandidates.length > 0) {
+        const vConf = confCandidates[confCandidates.length - 1];
+        const minRemBoundary = Math.max(
+          vConf + 45,
+          confHeaderEnds.length ? Math.max(...confHeaderEnds) - 8 : 0
+        );
+        const remMax = Math.min(
+          rightmostEdge - 80,
+          remHeaderStarts.length ? Math.min(...remHeaderStarts) + 8 : rightmostEdge - 80
+        );
+        const remCandidates = vEdges.filter((v) => v >= minRemBoundary && v <= remMax);
+        if (remCandidates.length > 0) {
+          const snappedConfX =
+            Number.isFinite(minLeftStatus) && minLeftStatus >= vConf - 6 && minLeftStatus < vConf
+              ? minLeftStatus - 2
+              : vConf - 1.5;
+          return {
+            confX: snappedConfX,
+            remX: remCandidates[0] - 4.0,
+            usedVectorCols: true,
+          };
+        }
+      }
+    }
 
-  let confX = defaultConfX;
-  let remX = defaultRemX;
+    const hasLocalSignals = confHeaderStarts.length > 0 || statusStarts.length > 0;
+    if (!hasLocalSignals && vEdges.length < 3 && prevBounds) {
+      return prevBounds;
+    }
+
+    let confX = statusStarts.length
+      ? Math.min(...statusStarts) - 6
+      : confHeaderStarts.length
+        ? Math.min(...confHeaderStarts) - 10
+        : prevBounds?.confX ?? 210;
+    if (confHeaderStarts.length && !statusStarts.length) {
+      confX = Math.min(confX, Math.min(...confHeaderStarts) - 8);
+    }
+
+    const col1RightEdge = Math.max(
+      confHeaderEnds.length ? Math.max(...confHeaderEnds) : 0,
+      statusEnds.length ? Math.max(...statusEnds) : 0
+    );
+    const remHeaderMin = remHeaderStarts.length ? Math.min(...remHeaderStarts) - 8 : 0;
+    let remX =
+      col1RightEdge > confX + 40
+        ? remHeaderMin > col1RightEdge + 6
+          ? Math.min(col1RightEdge + 8, remHeaderMin)
+          : col1RightEdge + 8
+        : remHeaderMin > confX + 45
+          ? remHeaderMin
+          : prevBounds?.remX ?? confX + 115;
+
+    return { confX, remX, usedVectorCols: false };
+  };
+
+  const docFallbackBounds = calibrateBoundsForLines(pageLines.slice(firstTableIdx));
+  let activeBounds = docFallbackBounds;
   let inTable = false;
   let currentRow = null;
   let pendingRem = [];
@@ -1068,90 +1524,317 @@ export async function parsePdfVpat(bufferOrBytes, filename = 'uploaded-vpat.pdf'
   let saw508 = false;
   let sawEu = false;
 
+  const CROSS_REF_START_RX =
+    /^(?:Related\s+WCAG|Also\s+applies\s+to|See\s+also|Mapped\s+to|Revised\s+Section\s+508(?:\s+Criteria)?|EN\s*301\s*549(?:\s+Criteria)?)\b/i;
+  const CROSS_REF_ONLY_LINE_RX =
+    /^(?:\d{1,3}(?:\.\d{1,2}){0,5})\s*\((?:Web|Software|Electronic|Authoring|Support|Product|Non-web|Open|Closed)[^)]*\)$/i;
+  const SECTION_DIVIDER_RX =
+    /^(?:Table\s+\d+\s*:|Chapter\s+\d+\s*:|Legal\s+Disclaimer|Notes\s*:|WCAG\s+2\.x\s+Report|Revised\s+Section\s+508\s+Report|EN\s+301\s+549\s+Report)/i;
+
   const flushRow = () => {
     if (!currentRow) return;
-    let confRaw = currentRow.confParts.join(' ').replace(/\s+/g, ' ').trim();
+    let confRaw = currentRow.confParts.join('\n').replace(/[ \t]+/g, ' ').trim();
     let remRaw = currentRow.remParts.join(' ').replace(/\s+/g, ' ').trim();
 
-    const statusLead = /^(Partially\s*Supports|Does\s*Not\s*Support|Not\s*Applicable|Not\s*Evaluated|Supports)\b(.*)$/i;
-    if (!confRaw && remRaw) {
+    if (!confRaw && remRaw && !currentRow.usedVectorCols) {
+      const statusLead = /^(Partially\s*Supports|Does\s*Not\s*Support|Not\s*Applicable|Not\s*Evaluated|Supports)\b(.*)$/i;
       const rm = statusLead.exec(remRaw);
       if (rm) {
         confRaw = rm[1];
         remRaw = rm[2].trim();
       }
     }
-    if (!confRaw && currentRow.col0Tail) {
-      const cm = /\b(Partially\s*Supports|Does\s*Not\s*Support|Not\s*Applicable|Not\s*Evaluated|Supports)\b/i.exec(currentRow.col0Tail);
-      if (cm) confRaw = cm[1];
-    }
 
-    const conformance = normalizePdfConformanceCell(confRaw);
-    parsedEntries.push({
+    const parsedConf = normalizePdfConformanceCell(confRaw);
+    const entry = {
       criterionId: currentRow.criterionId,
-      conformance,
+      conformance: parsedConf.conformance,
       remarks: remRaw,
       remediation: parseRemediationInline(remRaw),
       autoEvidence: null,
-      manualVerified: conformance !== 'Needs Manual Review' && conformance !== '',
-    });
+      manualVerified: false,
+      verificationState: 'pdf_heuristic',
+    };
+    if (parsedConf.scopeRatings.length > 0) entry.scopeRatings = parsedConf.scopeRatings;
+    if (parsedConf.rawConformance && parsedConf.rawConformance !== parsedConf.conformance) {
+      entry.rawConformance = parsedConf.rawConformance;
+    }
+    parsedEntries.push(entry);
     currentRow = null;
   };
 
-  for (let idx = firstTableIdx; idx < pageLines.length; idx++) {
-    const ln = pageLines[idx];
-    const t = ln.text;
-    if (!t || isRunningChrome(t)) continue;
+  const allCritStartXs = pageLines
+    .slice(firstTableIdx)
+    .map((l) => {
+      const leftItems = l.items.filter((it) => it.x < 160);
+      if (leftItems.length === 0) return null;
+      const joined = joinPdfLineItems(leftItems);
+      if (/^[\u2022\u25CF\u25E6\-*]\s/.test(joined)) return null;
+      return extractCriterionId(joined) ? Math.min(...leftItems.map((it) => it.x)) : null;
+    })
+    .filter((x) => x !== null);
+  const docBaseCol0X = allCritStartXs.length ? Math.min(...allCritStartXs) : 36;
 
-    if (isTableHeaderLine(idx)) {
-      flushRow();
-      pendingRem = [];
-      inTable = true;
-      const nextT = pageLines[idx + 1]?.text || '';
-      if (/\b(Level|Explanations)\b/i.test(nextT) && !extractCriterionId(nextT) && !/\bCriteria\b/i.test(nextT)) {
-        idx++;
+  const inspectCol0LinesForId = (col0LineObjs, inCrossRef = false) => {
+    for (const { text, startX } of col0LineObjs) {
+      if (!text) continue;
+      if (CROSS_REF_START_RX.test(text)) break;
+      if (/^[\u2022\u25CF\u25E6\-*]\s/.test(text)) continue;
+      if (startX > docBaseCol0X + 14) continue;
+      if (inCrossRef && CROSS_REF_ONLY_LINE_RX.test(text)) continue;
+      const cid = extractCriterionId(text, { allowOutOfSubset: true });
+      if (cid) return { cid, outOfCatalog: false };
+      const anyId = extractAnyStandardId(text);
+      if (anyId) return { cid: null, outOfCatalog: true };
+    }
+    return { cid: null, outOfCatalog: false };
+  };
+
+  let gridInCrossRefBlock = false;
+  for (const pd of pagesData) {
+    if (pd.page < firstTablePage || skippedGuidancePages.has(pd.page)) continue;
+
+    let lines = pd.lines;
+    if (pd.page === firstTablePage) {
+      const idxOnPage = lines.findIndex((_, i) => isTableHeaderAt(lines, i));
+      if (idxOnPage >= 0) lines = lines.slice(idxOnPage);
+    }
+    if (lines.length === 0) continue;
+
+    const firstMidHdrIdx = lines.findIndex((ln, i) => i > 2 && isTableHeaderAt(lines, i));
+    const upperSegLines = firstMidHdrIdx > 0 ? lines.slice(0, firstMidHdrIdx) : lines;
+    activeBounds = calibrateBoundsForLines(upperSegLines, pd.grid.vEdges, activeBounds);
+    let { confX, remX, usedVectorCols } = activeBounds;
+    const wideH = pd.grid.wideH || [];
+
+    const processLinesFallback = (chunkLines) => {
+      let inCrossRefBlock = gridInCrossRefBlock;
+      for (let idx = 0; idx < chunkLines.length; idx++) {
+        const ln = chunkLines[idx];
+        const t = ln.text;
+        if (!t || isChromeLine(ln, pd.height)) continue;
+
+        if (isTableHeaderAt(chunkLines, idx)) {
+          pendingRem = [];
+          inTable = true;
+          const nextHdrIdx = chunkLines.findIndex((l2, j) => j > idx + 1 && isTableHeaderAt(chunkLines, j));
+          const segSlice = chunkLines.slice(idx, nextHdrIdx > idx ? nextHdrIdx : chunkLines.length);
+          activeBounds = calibrateBoundsForLines(segSlice, pd.grid.vEdges, activeBounds);
+          ({ confX, remX, usedVectorCols } = activeBounds);
+          const nextT = chunkLines[idx + 1]?.text || '';
+          if (/\b(Level|Explanations)\b/i.test(nextT) && !extractCriterionId(nextT) && !/\bCriteria\b/i.test(nextT)) {
+            idx++;
+          }
+          continue;
+        }
+
+        if (SECTION_DIVIDER_RX.test(t)) {
+          flushRow();
+          pendingRem = [];
+          inCrossRefBlock = false;
+          gridInCrossRefBlock = false;
+          if (/^Legal\s+Disclaimer/i.test(t)) inTable = false;
+          continue;
+        }
+
+        if (!inTable) continue;
+
+        const col0Items = ln.items.filter((it) => it.x < confX);
+        const col0 = joinPdfLineItems(col0Items);
+        const col1 = joinPdfLineItems(ln.items.filter((it) => it.x >= confX && it.x < remX));
+        const col2 = joinPdfLineItems(ln.items.filter((it) => it.x >= remX));
+
+        const col0StartX = col0Items.length ? Math.min(...col0Items.map((it) => it.x)) : Infinity;
+        const isBulletedOrIndented = /^[\u2022\u25CF\u25E6\-*]\s/.test(col0) || col0StartX > docBaseCol0X + 14;
+        const isSectionSubheaderRow =
+          HEADING_PLACEHOLDER_PATTERN.test(col1) ||
+          (/^\d{1,3}\s+[A-Z]/.test(col0) && !extractCriterionId(col0));
+
+        if (isSectionSubheaderRow) {
+          flushRow();
+          pendingRem = [];
+          inCrossRefBlock = false;
+          gridInCrossRefBlock = false;
+          continue;
+        }
+
+        if (CROSS_REF_START_RX.test(col0)) {
+          inCrossRefBlock = true;
+          gridInCrossRefBlock = true;
+        }
+        const isCrossRefOnlyCont = inCrossRefBlock && CROSS_REF_ONLY_LINE_RX.test(col0);
+        const allowIdCheck = !isBulletedOrIndented && !isCrossRefOnlyCont;
+        const cid = allowIdCheck ? extractCriterionId(col0, { allowOutOfSubset: true }) : null;
+        const anyStdId = allowIdCheck ? extractAnyStandardId(col0) : null;
+        if (cid) {
+          inCrossRefBlock = false;
+          gridInCrossRefBlock = false;
+          flushRow();
+          if (/^(302|602|603)\./.test(cid)) saw508 = true;
+          if (/^12\./.test(cid)) sawEu = true;
+          currentRow = {
+            criterionId: cid,
+            usedVectorCols,
+            confParts: col1 ? [col1] : [],
+            remParts: [...pendingRem, ...(col2 ? [col2] : [])],
+          };
+          pendingRem = [];
+        } else if (currentRow) {
+          if (allowIdCheck && anyStdId) {
+            inCrossRefBlock = false;
+            gridInCrossRefBlock = false;
+            flushRow();
+            pendingRem = [];
+          } else {
+            if (col1) currentRow.confParts.push(col1);
+            if (col2) currentRow.remParts.push(col2);
+          }
+        } else if (!col0 && !col1 && col2) {
+          pendingRem.push(col2);
+        }
+      }
+    };
+
+    if (wideH.length >= 3) {
+      const tableBottomY = wideH[wideH.length - 1];
+      const bands = [];
+      bands.push({ top: Infinity, bot: wideH[0] });
+      for (let k = 0; k < wideH.length - 1; k++) {
+        bands.push({ top: wideH[k], bot: wideH[k + 1] });
+      }
+      if (tableBottomY > 42) {
+        bands.push({ top: tableBottomY, bot: 38 });
+      }
+
+      const usedLineSet = new Set();
+      let pendingHeaderSplitCols = '';
+      for (const band of bands) {
+        const bandLines = lines.filter(
+          (ln) =>
+            !usedLineSet.has(ln) &&
+            ln.y <= band.top + 1.5 &&
+            ln.y > band.bot + 1.5 &&
+            ln.text &&
+            !isChromeLine(ln, pd.height)
+        );
+        for (const ln of bandLines) usedLineSet.add(ln);
+        if (bandLines.length === 0) continue;
+
+        const fullBandText = bandLines.map((l) => l.text).join(' ').trim();
+        const col0LineObjs = bandLines
+          .map((l) => {
+            const items = l.items.filter((it) => it.x < confX);
+            return {
+              text: joinPdfLineItems(items),
+              startX: items.length ? Math.min(...items.map((it) => it.x)) : Infinity,
+            };
+          })
+          .filter((o) => Boolean(o.text));
+        const col0Lines = col0LineObjs.map((o) => o.text);
+        const col1Lines = bandLines
+          .map((l) => joinPdfLineItems(l.items.filter((it) => it.x >= confX && it.x < remX)))
+          .filter(Boolean);
+        const col2Lines = bandLines
+          .map((l) => joinPdfLineItems(l.items.filter((it) => it.x >= remX)))
+          .filter(Boolean);
+
+        const hasHeaderCriteria = col0Lines.some((t) =>
+          /^(?:Criteria|Checkpoint|Success\s+Criterion|WCAG\s+2\.\d\s+(?:Checkpoint|Success\s+Criterion))\b/i.test(t)
+        );
+        const col12Joined = [...col1Lines, ...col2Lines].join(' ');
+        const combinedHeaderCols = [pendingHeaderSplitCols, col12Joined].filter(Boolean).join(' ');
+        const hasHeaderCols = /\b(Conformance|Evaluation|Remarks|Explanations?)\b/i.test(combinedHeaderCols);
+        if (
+          !hasHeaderCriteria &&
+          col0Lines.some((t) => /^WCAG\s+2\.\s*\d\b/i.test(t)) &&
+          /\b(?:Conformance|Evaluation)\b/i.test(col12Joined)
+        ) {
+          pendingHeaderSplitCols = col12Joined;
+          continue;
+        }
+        pendingHeaderSplitCols = '';
+        if (hasHeaderCriteria && hasHeaderCols) {
+          if (
+            /\b(?:Level|WCAG\s+Level)\b/i.test(combinedHeaderCols) &&
+            /\bEvaluation\b/i.test(combinedHeaderCols) &&
+            !/\b(?:Remarks|Explanations?)\b/i.test(combinedHeaderCols)
+          ) {
+            flushRow();
+            pendingRem = [];
+            inTable = false;
+            continue;
+          }
+          const topY = bandLines[0]?.y ?? Infinity;
+          const restLines = lines.filter((l) => l.y <= topY + 2);
+          const nextHdr = restLines.findIndex((l, j) => j > 2 && isTableHeaderAt(restLines, j));
+          const segSlice = nextHdr > 2 ? restLines.slice(0, nextHdr) : restLines;
+          activeBounds = calibrateBoundsForLines(segSlice, pd.grid.vEdges, activeBounds);
+          ({ confX, remX, usedVectorCols } = activeBounds);
+          inTable = true;
+          pendingRem = [];
+          continue;
+        }
+
+        const isBandSubheaderRow =
+          col1Lines.some((t) => HEADING_PLACEHOLDER_PATTERN.test(t)) ||
+          (col0Lines.length > 0 && /^\d{1,3}\s+[A-Z]/.test(col0Lines[0]) && !extractCriterionId(col0Lines[0]));
+        if (SECTION_DIVIDER_RX.test(fullBandText) || isBandSubheaderRow) {
+          flushRow();
+          pendingRem = [];
+          gridInCrossRefBlock = false;
+          if (/^Legal\s+Disclaimer/i.test(fullBandText)) inTable = false;
+          continue;
+        }
+
+        if (!inTable) continue;
+
+        // If a band contains 2+ top-level unindented criterion rows (missing interior horizontal border),
+        // split this band line-by-line rather than dropping the 2nd+ criterion.
+        const multiIdsInBand = [];
+        for (const o of col0LineObjs) {
+          if (CROSS_REF_START_RX.test(o.text)) break;
+          if (/^[\u2022\u25CF\u25E6\-*]\s/.test(o.text) || o.startX > docBaseCol0X + 14) continue;
+          if (gridInCrossRefBlock && CROSS_REF_ONLY_LINE_RX.test(o.text)) continue;
+          const cid = extractCriterionId(o.text, { allowOutOfSubset: true });
+          if (cid) multiIdsInBand.push(cid);
+        }
+        if (new Set(multiIdsInBand).size >= 2) {
+          processLinesFallback(bandLines);
+          continue;
+        }
+
+        const bandHasCrossRef = col0LineObjs.some(
+          (o) => CROSS_REF_START_RX.test(o.text) || CROSS_REF_ONLY_LINE_RX.test(o.text)
+        );
+        const { cid, outOfCatalog } = inspectCol0LinesForId(col0LineObjs, gridInCrossRefBlock);
+        if (cid) {
+          flushRow();
+          gridInCrossRefBlock = bandHasCrossRef;
+          if (/^(302|602|603)\./.test(cid)) saw508 = true;
+          if (/^12\./.test(cid)) sawEu = true;
+          currentRow = {
+            criterionId: cid,
+            usedVectorCols,
+            confParts: [...col1Lines],
+            remParts: [...pendingRem, ...col2Lines],
+          };
+          pendingRem = [];
+        } else if (outOfCatalog) {
+          flushRow();
+          gridInCrossRefBlock = false;
+          pendingRem = [];
+        } else if (currentRow) {
+          if (bandHasCrossRef) gridInCrossRefBlock = true;
+          if (col1Lines.length > 0) currentRow.confParts.push(...col1Lines);
+          if (col2Lines.length > 0) currentRow.remParts.push(...col2Lines);
+        } else if (col0Lines.length === 0 && col1Lines.length === 0 && col2Lines.length > 0) {
+          pendingRem.push(...col2Lines);
+        }
       }
       continue;
     }
 
-    if (/^(?:Table\s+\d+\s*:|Chapter\s+\d+\s*:|Legal\s+Disclaimer|Notes\s*:|WCAG\s+2\.x\s+Report|Revised\s+Section\s+508\s+Report|EN\s+301\s+549\s+Report)/i.test(t)) {
-      flushRow();
-      pendingRem = [];
-      if (/^Legal\s+Disclaimer/i.test(t)) inTable = false;
-      continue;
-    }
-
-    if (!inTable) continue;
-
-    const col0 = joinPdfLineItems(ln.items.filter((it) => it.x < confX));
-    const col1 = joinPdfLineItems(ln.items.filter((it) => it.x >= confX && it.x < remX));
-    const col2 = joinPdfLineItems(ln.items.filter((it) => it.x >= remX));
-
-    const cid = extractCriterionId(col0);
-    if (cid) {
-      flushRow();
-      if (/^(302|602|603)\./.test(cid)) saw508 = true;
-      if (/^12\./.test(cid)) sawEu = true;
-      currentRow = {
-        criterionId: cid,
-        col0Tail: col0,
-        confParts: col1 ? [col1] : [],
-        remParts: [...pendingRem, ...(col2 ? [col2] : [])],
-      };
-      pendingRem = [];
-    } else if (currentRow) {
-      // Stop accumulating if an out-of-scope criterion (e.g., Level AAA 1.2.6 or EN 9.x) starts in col0
-      if (/^(?:SC\s+)?\d{1,3}\.\d{1,2}(?:\.\d{1,2})?(?:\.\d{1,2})?\b/.test(col0)) {
-        flushRow();
-        pendingRem = [];
-      } else {
-        if (col1) currentRow.confParts.push(col1);
-        if (col2) currentRow.remParts.push(col2);
-      }
-    } else if (!col0 && !col1 && col2) {
-      // Vertically-centered first row (e.g., AIM PDF where Remarks starts slightly above Criteria text)
-      pendingRem.push(col2);
-    }
+    processLinesFallback(lines);
   }
   flushRow();
 
@@ -1161,10 +1844,8 @@ export async function parsePdfVpat(bufferOrBytes, filename = 'uploaded-vpat.pdf'
     );
   }
 
-  if (saw508 && sawEu) meta.edition = 'INT';
-  else if (saw508) meta.edition = '508';
-  else if (sawEu) meta.edition = 'EU';
-  else meta.edition = 'WCAG';
+  meta.edition = detectEditionFromSources(headerJoined, parsedEntries);
+  meta.wcagVersion = detectWcagVersionFromSources(headerJoined, parsedEntries);
 
   const uniqueCount = new Set(parsedEntries.map((e) => e.criterionId)).size;
   const duplicates = summarizeDuplicates(parsedEntries);
@@ -1178,7 +1859,7 @@ export async function parsePdfVpat(bufferOrBytes, filename = 'uploaded-vpat.pdf'
       rawRowCount: parsedEntries.length,
       duplicates,
       heuristicNotice:
-        'PDF parsed locally via Mozilla PDF.js text-coordinate extraction. Because PDFs lack native table markup, confirm any flagged layout/blank-remark findings against your source Word .docx or OpenACR .yaml.',
+        'PDF parsed locally via Mozilla PDF.js text-coordinate and vector table extraction. Because PDFs lack native semantic markup, confirm any flagged layout/blank-remark findings against your source Word .docx or OpenACR .yaml.',
     },
     meta,
     entries: parsedEntries,

@@ -14,7 +14,11 @@ import {
   SECTION_508_CHAPTER_3,
   SECTION_508_CHAPTER_6,
   EN301549_CHAPTER_12,
+  RECOGNIZED_WCAG_AAA_IDS,
   getCriteriaForEdition,
+  isHeadingPlaceholderTerm,
+  isOfficialCrossReferenceTerm,
+  isRecognizedOutOfSubsetCriterionId,
 } from './catalog.mjs';
 
 const WCAG_ID_SET = new Set(WCAG_CRITERIA.map((c) => c.id));
@@ -49,12 +53,148 @@ const ASSISTIVE_TECH_PATTERNS = [
   /\bvoiceover\b/i,
   /\btalkback\b/i,
   /\bnarrator\b/i,
+  /\borca\b/i,
   /\bkeyboard[- ]only\b/i,
   /\bmanual\s+keyboard\b/i,
-  /\bscreen\s+reader\b/i,
   /\bzoomtext\b/i,
   /\bdragon\b/i,
 ];
+
+const GENERIC_MANUAL_TESTING_PATTERNS = [
+  /\bmanual\s+(?:test(?:ing)?|eval(?:uation)?|audit(?:ing)?|verif(?:y|ication)|inspection|walkthrough|review)\b/i,
+  /\bscreen\s+reader\b/i,
+  /\bassistive\s+technolog(?:y|ies)\b/i,
+  /\busability\s+testing\b/i,
+  /\bpeople\s+with\s+disabilities\b/i,
+  /\b(?:expert|human|source[- ]code)\s+(?:review|inspection|audit(?:ing)?|eval(?:uation)?)\b/i,
+];
+
+const SCRUB_AT_NEGATIONS = (txt) =>
+  String(txt || '')
+    .replace(
+      /\b(?:no|not|without|never|excluding|excludes?)\s+(?:[a-z0-9-]+\s+){0,2}(?:nvda|jaws|voiceover|talkback|narrator|orca|zoomtext|dragon|screen\s+reader|keyboard[- ]only|manual\s+keyboard|manual\s+test(?:ing)?)(?:\s+(?:or|and)\s+(?:nvda|jaws|voiceover|talkback|narrator|orca|zoomtext|dragon|screen\s+reader))*/gi,
+      ''
+    )
+    .replace(
+      /\b(?:nvda|jaws|voiceover|talkback|narrator|orca|zoomtext|dragon|screen\s+reader|keyboard[- ]only)(?:\s+(?:or|and)\s+(?:nvda|jaws|voiceover|talkback|narrator|orca|zoomtext|dragon))?\s+(?:was|were|is|are)?\s*not\s+(?:used|tested|evaluated|run|included)\b/gi,
+      ''
+    );
+
+const SCRUB_OVERLAY_NEGATIONS = (txt) =>
+  String(txt || '')
+    .replace(
+      /\b(?:does\s+not|do\s+not|did\s+not|without|no|never|not|avoid(?:s|ing)?)\s+(?:use|rely\s+on|using|include|deploy|have|install)?\s*(?:an?\s+|any\s+)?(?:third[- ]party\s+)?(?:accessibility\s+)?(?:accessibe|userway|audioeye|equalweb\s+widget|accessibility\s+overlay|accessibility\s+widget|overlay|widget)s?\b/gi,
+      ''
+    )
+    .replace(
+      /\b(?:accessibe|userway|audioeye|equalweb\s+widget|accessibility\s+overlay|accessibility\s+widget|overlay|widget)s?\s+(?:was|were|is|are)\s+not\s+(?:used|enabled|installed|present|relied\s+on)\b/gi,
+      ''
+    );
+
+/**
+ * Primary-source non-web software exemptions (strictly separated by standard):
+ * - Revised Section 508 (36 CFR Part 1194, E207.2 Exception 2 & E207.2.1; https://www.access-board.gov/ict/):
+ *   Non-Web software is NOT required to conform to 4 WCAG 2.0 criteria: 2.4.1, 2.4.5, 3.2.3, 3.2.4.
+ *   2.4.2 (Page Titled) and 3.1.1 (Language of Page) remain applicable via E207.2.1 word substitution
+ *   ("Web page"/"page" -> "software").
+ * - ETSI EN 301 549 V3.2.1 Clause 11 (non-web software, including native mobile apps; Clause 9 covers Web,
+ *   Clause 10 covers non-web documents where 10.2.4.2 STILL applies):
+ *   Clause 11 treats 6 WCAG counterparts as void/not applicable for non-web software: 2.4.1, 2.4.2, 2.4.5,
+ *   3.1.2, 3.2.3, 3.2.4. 3.1.1 STILL applies (11.3.1.1).
+ * - W3C WCAG2ICT 2.2 (https://www.w3.org/TR/wcag2ict-22/): Informative guidance (non-normative; notes 2.4.2
+ *   software title guidance depends on platform support and distinguishes 508's 4 exemptions vs EN's 6).
+ * - WCAG (Web) Edition: Applies to web content; no non-web software exemption applies.
+ * - International (INT) Edition: Covers BOTH Section 508 and EN 301 549, so only their shared intersection
+ *   (2.4.1, 2.4.5, 3.2.3, 3.2.4) is universally exempt for non-web software; 2.4.2 remains applicable under 508.
+ */
+export const SECTION_508_E207_2_NON_WEB_EXEMPT = new Set(['2.4.1', '2.4.5', '3.2.3', '3.2.4']);
+export const EN_301_549_CH11_NON_WEB_NA = new Set(['2.4.1', '2.4.2', '2.4.5', '3.1.2', '3.2.3', '3.2.4']);
+
+/**
+ * Strict affirmative non-web SOFTWARE scope detector.
+ * Rules:
+ * 1. Conflicting web-content/hybrid signals or HTTP(S) scopeUrls ALWAYS block blanket software exemption
+ *    (even if meta.productType === 'non-web-software').
+ * 2. Negated/excluded software mentions ("no desktop client", "desktop client excluded") NEVER grant exemption.
+ * 3. Criterion remarks NEVER establish product-wide software scope on their own (they can only veto via web signals).
+ * 4. Non-web document-only scope ("PDF document", "electronic document") is NOT software (EN 10.2.4.2 still applies).
+ * 5. Bare "desktop", "editor", "IDE", or "not a web application" alone NEVER grants software exemption.
+ */
+export function isExplicitNonWebSoftwareScope(meta = {}, remarks = '', rowScope = '') {
+  const scopeLow = String(rowScope || '').trim().toLowerCase();
+  if (scopeLow === 'web') return false;
+  const explicitType = String(meta?.productType || '').trim().toLowerCase();
+  if (explicitType === 'web' || explicitType === 'document' || explicitType === 'non-web-document') {
+    return false;
+  }
+  if (explicitType === 'hybrid' && !/^(?:software|desktop|closed)/i.test(scopeLow)) {
+    return false;
+  }
+
+  // 1. Check conflicting HTTP(S) scope URLs FIRST (unless row itself explicitly narrows scope to Software/Desktop)
+  const hasWebScopeUrls =
+    Array.isArray(meta?.scopeUrls) && meta.scopeUrls.some((u) => /^https?:\/\//i.test(String(u || '').trim()));
+  if (hasWebScopeUrls && !/^(?:software|desktop|closed)/i.test(scopeLow)) return false;
+
+  const metaText = `${meta?.productName || ''} ${meta?.productDescription || ''} ${meta?.notes || ''}`;
+  const allText = `${metaText} ${remarks || ''}`;
+
+  // Strip explicit negations of web scope ("not a web application", "no web content", "without web interface")
+  const scrubWebNegations = (txt) =>
+    txt.replace(
+      /\b(?:not\s+(?:a\s+)?|no\s+|without\s+(?:any\s+)?)(?:web\s+app(?:lication)?|web[- ]based|web\s+content|web\s+interface|web\s+version|web\s+pages?|browser[- ]based|website)\b/gi,
+      ''
+    );
+
+  if (!/^(?:software|desktop|closed)/i.test(scopeLow)) {
+    const scrubbedAll = scrubWebNegations(allText);
+    const hasWebSignal =
+      /\b(web\s+app(?:lication)?|web[- ]based|web\s+editor|online\s+editor|browser[- ]based|browser\s+editor|browser\s+(?:ide|app(?:lication)?|version)|cloud\s+ide|web\s+ide|web\s+portal|web\s+client|web\s+interface|web\s+content|web\s+version|web\s+pages?|web\s*(?:and|\+|\/|&)\s*(?:desktop|native|mobile)|(?:desktop|native|mobile)\s*(?:and|\+|\/|&)\s*web|html\s+pages?|online\s+html|served\s+over\s+https?|saas|website)\b/i.test(
+        scrubbedAll
+      );
+    if (hasWebSignal) return false;
+  }
+
+  // Exclude non-web document-only scope in metadata OR row remarks (EN 301 549 Clause 10 retains 10.2.4.2 Page Titled for documents)
+  const hasDocumentSignal =
+    /\b(pdf\s+document|pdf[- ]only|electronic\s+document|non[- ]web\s+document|word\s+document|epub\s+document)\b/i.test(allText);
+  if (hasDocumentSignal) return false;
+
+  // Reject if software component is explicitly negated or excluded from scope in metadata OR remarks
+  const softwareNegOrExcluded =
+    /\b(?:no|without|not|excluding|excludes?|does\s+not\s+include|out\s+of\s+scope(?:\s+for)?)\s+(?:a\s+|the\s+|any\s+|standalone\s+)?(?:non[- ]web\s+software|desktop\s+client|wpf\s+app(?:lication)?|(?:native\s+)?(?:windows|macos|linux|desktop|android|ios|mobile)\s+(?:desktop\s+)?app(?:lication)?)\b|\b(?:non[- ]web\s+software|desktop\s+client|wpf\s+app(?:lication)?|(?:native\s+)?(?:windows|macos|linux|desktop|android|ios|mobile)\s+(?:desktop\s+)?app(?:lication)?)\s+(?:is\s+|are\s+)?(?:excluded(?!\s+(?:under|by)\b)|out\s+of\s+scope|not\s+in\s+scope|not\s+included)\b/i;
+  if (softwareNegOrExcluded.test(allText)) return false;
+
+  if (/^(?:software|desktop|closed)/i.test(scopeLow)) return true;
+  if (explicitType === 'non-web-software') return true;
+
+  // Affirmative product-level non-web SOFTWARE identification only (never driven solely by remarks or "not a web application")
+  return /\b(non[- ]web\s+software|only\s+the\s+sections?\s+for\s+software\s+conformance|desktop\s+client|native\s+(?:windows|macos|linux|desktop|android|ios|mobile)\s+app(?:lication)?|windows\s+desktop\s+(?:client|app(?:lication)?)|macos\s+desktop\s+(?:client|app(?:lication)?)|wpf\s+app(?:lication)?)\b/i.test(
+    metaText
+  );
+}
+
+export function isQualifyingAssistiveTech508(meta = {}) {
+  const desc = `${meta?.productName || ''} ${meta?.productDescription || ''} ${meta?.notes || ''}`;
+  const scrubbedNegs = desc.replace(
+    /\b(?:not|no|neither|without|does\s+not|doesn't|do\s+not|never|fails?\s+to)\s+(?:an?\s+)?(?:assistive\s+technology|support(?:s|ing)?\s+(?:the\s+)?accessibility\s+services)\b/gi,
+    ''
+  );
+  const isAt = /\bassistive\s+technology\b/i.test(scrubbedNegs);
+  const supportsPlatform = /\bsupport(?:s|ing)?\s+(?:the\s+)?accessibility\s+services(?:\s+of\s+the\s+platform)?\b/i.test(scrubbedNegs);
+  return isAt && supportsPlatform;
+}
+
+export function isNonWebExemptForEdition(criterionId, editionId, meta = {}, remarks = '', rowScope = '') {
+  const ed = String(editionId || 'WCAG').trim().toUpperCase();
+  if (ed === '508' && WCAG_ID_SET.has(criterionId) && isQualifyingAssistiveTech508(meta)) {
+    return true;
+  }
+  if (!isExplicitNonWebSoftwareScope(meta, remarks, rowScope)) return false;
+  if (ed === '508' || ed === 'INT') return SECTION_508_E207_2_NON_WEB_EXEMPT.has(criterionId);
+  if (ed === 'EU') return EN_301_549_CH11_NON_WEB_NA.has(criterionId);
+  return false;
+}
 
 export function parseAxeWcagTag(tag) {
   const m = /^wcag(\d)(\d)(\d{1,2})$/.exec(String(tag || '').toLowerCase());
@@ -148,6 +288,14 @@ export function buildDraftFromAxe(axeJson, baseMeta = {}, existingAcr = null) {
   const evidence = extractAxeEvidence(axeJson);
   const nowDate = new Date().toISOString().slice(0, 10);
 
+  const draftEdition = String(baseMeta.edition || existingAcr?.meta?.edition || 'INT').trim().toUpperCase();
+  let draftWcagVer = String(baseMeta.wcagVersion || existingAcr?.meta?.wcagVersion || '').trim();
+  if (!draftWcagVer) {
+    draftWcagVer = draftEdition === '508' ? '2.0' : draftEdition === 'EU' ? '2.1' : '2.2';
+  } else if ((draftEdition === 'EU' || draftEdition === 'INT') && draftWcagVer === '2.0') {
+    draftWcagVer = '2.1';
+  }
+
   const meta = {
     productName: baseMeta.productName || existingAcr?.meta?.productName || 'Untitled Web Application',
     productVersion: baseMeta.productVersion || existingAcr?.meta?.productVersion || '1.0.0',
@@ -158,7 +306,8 @@ export function buildDraftFromAxe(axeJson, baseMeta = {}, existingAcr = null) {
       baseMeta.productDescription ||
       existingAcr?.meta?.productDescription ||
       'Web-based SaaS application evaluated across primary user workflows.',
-    edition: baseMeta.edition || existingAcr?.meta?.edition || 'INT',
+    edition: draftEdition,
+    wcagVersion: draftWcagVer,
     scopeUrls:
       baseMeta.scopeUrls ||
       existingAcr?.meta?.scopeUrls ||
@@ -178,9 +327,12 @@ export function buildDraftFromAxe(axeJson, baseMeta = {}, existingAcr = null) {
       .map((e) => [String(e.criterionId).trim(), e])
   );
 
+  const draftGroups = getCriteriaForEdition(meta.edition, { wcagVersion: meta.wcagVersion, excludeObsolete: false });
+  const draftIds = new Set(draftGroups.flatMap((g) => g.criteria.map((c) => c.id)));
   const entries = [];
 
   for (const sc of WCAG_CRITERIA) {
+    if (!draftIds.has(sc.id)) continue;
     const prev = existingEntries.get(sc.id);
     const ev = evidence.byCriterion.get(sc.id);
 
@@ -283,6 +435,7 @@ export function buildDraftFromAxe(axeJson, baseMeta = {}, existingAcr = null) {
   }
 
   for (const extra of [...SECTION_508_CHAPTER_3, ...SECTION_508_CHAPTER_6, ...EN301549_CHAPTER_12]) {
+    if (!draftIds.has(extra.id)) continue;
     const prev = existingEntries.get(extra.id);
     if (prev) {
       entries.push(prev);
@@ -348,17 +501,85 @@ export function lintACR(acr, axeJson = null, referenceDateStr = null, options = 
   }
 
   const WCAG22_ONLY = new Set(['2.4.11', '2.5.7', '2.5.8', '3.2.6', '3.3.7', '3.3.8']);
-  const explicitVer = String(options.wcagVersion || meta.wcagVersion || '').trim();
-  const hasAny22Row = entries.some((e) => e && WCAG22_ONLY.has(String(e.criterionId ?? '').trim()));
-  const hints21 =
-    explicitVer === '2.1' ||
-    (!hasAny22Row &&
-      /vpat[^\n]*2\.4|wcag\s*2\.1\b/i.test(
-        [meta.notes, meta.templateLabel, ...(Array.isArray(meta.standards) ? meta.standards : []), ...(Array.isArray(meta.evaluationMethods) ? meta.evaluationMethods : [])].join(' ')
-      ));
-  const wcagVersion = explicitVer === '2.2' ? '2.2' : hints21 ? '2.1' : '2.2';
+  const WCAG21_ONLY = new Set(['1.3.4', '1.3.5', '1.4.10', '1.4.11', '1.4.12', '1.4.13', '2.1.4', '2.5.1', '2.5.2', '2.5.3', '2.5.4', '4.1.3']);
+  const rawOptVer = String(options.wcagVersion || meta.wcagVersion || '').trim();
+  const metaTextRaw = [
+    meta.notes,
+    meta.templateLabel,
+    ...(Array.isArray(meta.standards) ? meta.standards : []),
+    ...(Array.isArray(meta.evaluationMethods) ? meta.evaluationMethods : []),
+  ].join(' ');
+  const metaText = metaTextRaw.replace(
+    /\b(?:not|no|excluding|excludes?|does\s+not\s+(?:include|cover|claim))\s+(?:[a-z]+\s+){0,2}WCAG\s*2\.2\b/gi,
+    ''
+  );
+  const isPopRow = (e) => {
+    const c = String(e?.conformance || '').trim();
+    return Boolean(c && c !== 'Needs Manual Review');
+  };
+  const hasAny22Row = entries.some((e) => e && WCAG22_ONLY.has(String(e.criterionId ?? '').trim()) && isPopRow(e));
+  const hasAny21Row = entries.some((e) => e && WCAG21_ONLY.has(String(e.criterionId ?? '').trim()) && isPopRow(e));
 
-  const requiredGroups = getCriteriaForEdition(editionId, { wcagVersion });
+  let wcagVersion = 'unknown';
+  if (rawOptVer === '2.0' || rawOptVer === '2.1' || rawOptVer === '2.2') {
+    wcagVersion = rawOptVer;
+  } else if (rawOptVer !== '' && rawOptVer !== 'unknown') {
+    wcagVersion = 'unknown';
+  } else if (rawOptVer === 'unknown') {
+    if (hasAny22Row || /\bwcag\s*2\.2\b/i.test(metaText)) wcagVersion = '2.2';
+    else if (/\bvpat[^\n]*2\.4\b|\bwcag\s*2\.1\b/i.test(metaText) || hasAny21Row) wcagVersion = '2.1';
+    else if (/\bwcag\s*2\.0\b/i.test(metaText)) wcagVersion = '2.0';
+    else wcagVersion = 'unknown';
+  } else if (hasAny22Row || /\bwcag\s*2\.2\b|\b2\.5\.7\b|\b2\.4\.11\b|\b3\.3\.8\b/i.test(metaText)) {
+    wcagVersion = '2.2';
+  } else if (/\bvpat[^\n]*2\.4\b|\bwcag\s*2\.1\b/i.test(metaText) || (hasAny21Row && !/\bwcag\s*2\.2\b/i.test(metaText))) {
+    wcagVersion = '2.1';
+  } else if (/\bwcag\s*2\.0\b/i.test(metaText) && !/\bwcag\s*2\.[12]\b/i.test(metaText)) {
+    wcagVersion = '2.0';
+  }
+
+  if (wcagVersion === 'unknown') {
+    add(
+      'RF-STRUCT',
+      'high',
+      'Undetermined WCAG Version (2.0 vs 2.1 vs 2.2)',
+      'Could not reliably identify whether this ACR targets WCAG 2.0 (38 A/AA criteria), 2.1 (50 criteria), or 2.2 (55 active criteria). Standalone WCAG checks used provisional shared coverage (37 criteria); EU/INT checks apply the EN 301 549 2.1 AA floor and 508 checks apply the 2.0 AA floor.',
+      null,
+      'Declare the exact target WCAG version (2.0, 2.1, or 2.2) in Applicable Standards/Guidelines or report metadata.'
+    );
+  }
+
+  const coversEn =
+    editionId === 'EU' ||
+    editionId === 'INT' ||
+    /\bEN\s*301\s*549\b/i.test(metaTextRaw) ||
+    entries.some((e) => /^12\./.test(String(e?.criterionId || '')));
+  const claimsEarlierObligation =
+    editionId === '508' || editionId === 'EU' || editionId === 'INT' || /\bwcag\s*2\.[01]\b/i.test(metaText);
+
+  let effectiveWcagVer = wcagVersion;
+  let excludeObsolete = wcagVersion === '2.2' && !claimsEarlierObligation;
+  if (wcagVersion === 'unknown') {
+    if (coversEn) {
+      effectiveWcagVer = '2.1';
+      excludeObsolete = false;
+    } else if (editionId === '508') {
+      effectiveWcagVer = '2.0';
+      excludeObsolete = false;
+    } else {
+      effectiveWcagVer = '2.0';
+      excludeObsolete = true;
+    }
+  } else if (coversEn && effectiveWcagVer === '2.0') {
+    // EN 301 549 V3.2.1 Clause 9/10/11 incorporates WCAG 2.1 AA (50 criteria + Ch.12 = 55)
+    effectiveWcagVer = '2.1';
+  }
+
+  const requiredGroups = getCriteriaForEdition(editionId, {
+    wcagVersion:
+      wcagVersion === 'unknown' && !coversEn && editionId !== '508' ? 'unknown' : effectiveWcagVer,
+    excludeObsolete,
+  });
   const requiredIds = requiredGroups.flatMap((g) => g.criteria.map((c) => c.id));
   const requiredSet = new Set(requiredIds);
 
@@ -379,6 +600,7 @@ export function lintACR(acr, axeJson = null, referenceDateStr = null, options = 
   const groupedById = new Map();
   const invalidRowIndices = [];
   const unknownIds = [];
+  const outOfSubsetIds = [];
 
   for (let idx = 0; idx < entries.length; idx++) {
     const row = entries[idx];
@@ -392,7 +614,11 @@ export function lintACR(acr, axeJson = null, referenceDateStr = null, options = 
       continue;
     }
     if (!ALL_CRITERIA_MAP.has(id)) {
-      unknownIds.push(id);
+      if (isRecognizedOutOfSubsetCriterionId(id)) {
+        outOfSubsetIds.push(id);
+      } else {
+        unknownIds.push(id);
+      }
       continue;
     }
     if (!groupedById.has(id)) groupedById.set(id, []);
@@ -422,11 +648,15 @@ export function lintACR(acr, axeJson = null, referenceDateStr = null, options = 
     );
   }
 
-  // Duplicate detection (both inline in entries[] and any surfaced by importers)
+  // Duplicate detection (split-scope rows with distinct explicit .scope values are allowed; same-scope duplicates flagged)
   const duplicateIds = [];
   const conflictingDuplicateIds = [];
   for (const [id, rows] of groupedById.entries()) {
     if (rows.length > 1) {
+      const explicitScopes = rows.map((r) => String(r.scope || '').trim().toLowerCase());
+      const allHaveDistinctScopes =
+        explicitScopes.every((s) => s.length > 0) && new Set(explicitScopes).size === rows.length;
+      if (allHaveDistinctScopes) continue;
       duplicateIds.push(id);
       const distinctStatuses = [...new Set(rows.map((r) => String(r.conformance || '').trim()))];
       if (distinctStatuses.length > 1) {
@@ -507,7 +737,9 @@ export function lintACR(acr, axeJson = null, referenceDateStr = null, options = 
     ...(Array.isArray(meta.evaluationMethods) ? meta.evaluationMethods : [String(meta.evaluationMethods || '')]),
     ...(Array.isArray(meta.assistiveTechMatrix) ? meta.assistiveTechMatrix : []),
   ].join(' ');
-  const hasManualAT = ASSISTIVE_TECH_PATTERNS.some((rx) => rx.test(methodsText));
+  const scrubbedMethodsForAt = SCRUB_AT_NEGATIONS(methodsText);
+  const hasManualAT = ASSISTIVE_TECH_PATTERNS.some((rx) => rx.test(scrubbedMethodsForAt));
+  const hasGenericManual = !hasManualAT && GENERIC_MANUAL_TESTING_PATTERNS.some((rx) => rx.test(scrubbedMethodsForAt));
 
   // --- RF-01: "100% Supports" Anomaly ---
   const activeWcag = wcagEntries.filter(
@@ -519,7 +751,7 @@ export function lintACR(acr, axeJson = null, referenceDateStr = null, options = 
     const emptySupportsRemarks = activeWcag.filter(
       (e) => e.conformance === 'Supports' && (!e.remarks || String(e.remarks).trim().length < 15)
     ).length;
-    if (emptySupportsRemarks > 0 || !hasManualAT) {
+    if (emptySupportsRemarks > 0 || (!hasManualAT && !hasGenericManual)) {
       add(
         'RF-01',
         'critical',
@@ -542,14 +774,20 @@ export function lintACR(acr, axeJson = null, referenceDateStr = null, options = 
     }
   }
 
-  // Check excessive Not Applicable ratio (prevents bypassing RF-01 by marking most rows N/A)
-  const naWcagCount = wcagEntries.filter((e) => e.conformance === 'Not Applicable').length;
-  if (wcagEntries.length >= 10 && naWcagCount / wcagEntries.length > 0.4) {
+  // Check excessive Not Applicable ratio excluding criteria legally exempt for non-web software
+  const nonExemptNaPool = wcagEntries.filter((e) => {
+    if (e.conformance !== 'Not Applicable') return true;
+    const rem = String(e.remarks ?? '').trim();
+    const effScope = String(e.scope || '').trim() || (/^Software\s*:/i.test(rem) ? 'Software' : '');
+    return !isNonWebExemptForEdition(e.criterionId, editionId, meta, rem, effScope);
+  });
+  const naWcagCount = nonExemptNaPool.filter((e) => e.conformance === 'Not Applicable').length;
+  if (nonExemptNaPool.length >= 10 && naWcagCount / nonExemptNaPool.length > 0.4) {
     add(
       'RF-04',
       'high',
-      `Excessive "Not Applicable" Claims (${naWcagCount}/${wcagEntries.length} WCAG Criteria)`,
-      `${Math.round((naWcagCount / wcagEntries.length) * 100)}% of WCAG criteria are marked "Not Applicable". Overusing N/A triggers buyer scrutiny and suggests incomplete evaluation.`,
+      `Excessive "Not Applicable" Claims (${naWcagCount}/${nonExemptNaPool.length} Applicable WCAG Criteria)`,
+      `${Math.round((naWcagCount / nonExemptNaPool.length) * 100)}% of non-exempt WCAG criteria are marked "Not Applicable". Overusing N/A triggers buyer scrutiny and suggests incomplete evaluation.`,
       null,
       'Verify each N/A row genuinely does not exist in your product and provide specific justification.'
     );
@@ -578,39 +816,122 @@ export function lintACR(acr, axeJson = null, referenceDateStr = null, options = 
   const contradictionItems = [];
   const overlayMentions = [];
 
+  const notesStr = String(meta.notes || '');
+  const hasDisclosedTermChange = (term) => {
+    if (!term || !notesStr) return false;
+    if (!/\b(?:terms?|deviat|defined\s+(?:as|in)|equivalent\s+to|replaces?)\b/i.test(notesStr)) return false;
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`\\b${escaped}\\b`, 'i').test(notesStr);
+  };
+
   for (const e of entries) {
     if (!e || typeof e !== 'object') continue;
     const id = String(e.criterionId ?? '').trim();
-    if (!id || !ALL_CRITERIA_MAP.has(id)) continue;
+    if (!id) continue;
 
-    const sc = ALL_CRITERIA_MAP.get(id);
-    const level = sc?.level || '';
     const conf = String(e.conformance ?? '').trim();
     const remarks = String(e.remarks ?? '').trim();
 
-    if (conf === 'Needs Manual Review' || conf === '') {
-      unverifiedDraftCount++;
+    if (!ALL_CRITERIA_MAP.has(id)) {
+      if (isRecognizedOutOfSubsetCriterionId(id) && conf && conf !== 'Needs Manual Review') {
+        const subScopeRatings = Array.isArray(e.scopeRatings) ? e.scopeRatings : [];
+        const hasScopedNotEval =
+          !RECOGNIZED_WCAG_AAA_IDS.has(id) &&
+          subScopeRatings.some((sr) => String(sr?.conformance || '').trim() === 'Not Evaluated');
+        const isValidTerm =
+          isOfficialCrossReferenceTerm(conf, id) ||
+          isHeadingPlaceholderTerm(conf) ||
+          OFFICIAL_CONFORMANCE_LEVELS.includes(conf) ||
+          hasDisclosedTermChange(conf);
+        if (!isValidTerm) {
+          nonStandardTermCount++;
+          add(
+            'RF-03',
+            'critical',
+            `Non-Standard Conformance Term on ${id}`,
+            `Found "${conf}". ITI VPAT® 2.5Rev defines standard conformance terms (${OFFICIAL_CONFORMANCE_LEVELS.join(', ')}) and expects any alternate terms to be explicitly explained in Notes.`,
+            id,
+            'Replace with a standard ITI conformance term or explicitly define this custom term in Notes.'
+          );
+        } else if ((conf === 'Not Evaluated' && !RECOGNIZED_WCAG_AAA_IDS.has(id)) || hasScopedNotEval) {
+          nonStandardTermCount++;
+          add(
+            'RF-03',
+            'critical',
+            `Improper "Not Evaluated" on Required Criterion ${id}`,
+            `"Not Evaluated" is ONLY permitted for WCAG Level AAA criteria under ITI VPAT® 2.5Rev instructions (not ${id}).`,
+            id,
+            'Evaluate this criterion and assign Supports, Partially Supports, Does Not Support, or Not Applicable.'
+          );
+        }
+      }
       continue;
     }
 
-    // RF-03: Official ITI VPAT 2.5Rev Conformance Terminology
-    if (!OFFICIAL_CONFORMANCE_LEVELS.includes(conf)) {
+    const sc = ALL_CRITERIA_MAP.get(id);
+    const level = sc?.level || '';
+    const isObsoleteRow = id === '4.1.1' && wcagVersion === '2.2';
+    const isInEditionScope = requiredSet.has(id);
+
+    const scopeRatings = Array.isArray(e.scopeRatings) ? e.scopeRatings : [];
+    const invalidScopedTerms = [];
+    let hasImproperScopedNotEval = false;
+    for (const sr of scopeRatings) {
+      const sConf = String(sr?.conformance || '').trim();
+      if (!sConf || sConf === 'Needs Manual Review') continue;
+      if (sConf === 'Not Evaluated' && level !== 'AAA') {
+        hasImproperScopedNotEval = true;
+      } else if (!isOfficialCrossReferenceTerm(sConf, id) && !OFFICIAL_CONFORMANCE_LEVELS.includes(sConf) && !hasDisclosedTermChange(sConf)) {
+        invalidScopedTerms.push(`${sr.scope}: "${sConf}"`);
+      }
+    }
+
+    if (conf === 'Needs Manual Review' || conf === '') {
+      if (!isObsoleteRow && isInEditionScope) unverifiedDraftCount++;
+      if (hasImproperScopedNotEval) {
+        nonStandardTermCount++;
+        add(
+          'RF-03',
+          'critical',
+          `Improper "Not Evaluated" on Required Criterion ${id}`,
+          `"Not Evaluated" is ONLY permitted for WCAG Level AAA criteria under ITI VPAT® 2.5Rev instructions (not ${level ? `WCAG Level ${level}` : 'Section 508 / EN 301 549'}).`,
+          id,
+          'Evaluate this criterion and assign Supports, Partially Supports, Does Not Support, or Not Applicable.'
+        );
+      }
+      continue;
+    }
+
+    const isCrossRef = isOfficialCrossReferenceTerm(conf, id);
+
+    // RF-03: Official ITI VPAT 2.5Rev Conformance Terminology (allowing official cross-references on 501/504.2/602.3/11.8.2/12.1.2/12.2.4 & Notes disclosures)
+    if (!isCrossRef && !OFFICIAL_CONFORMANCE_LEVELS.includes(conf) && !hasDisclosedTermChange(conf)) {
       nonStandardTermCount++;
       add(
         'RF-03',
         'critical',
         `Non-Standard Conformance Term on ${id}`,
-        `Found "${conf}". ITI VPAT® 2.5Rev strictly permits: ${OFFICIAL_CONFORMANCE_LEVELS.join(', ')}.`,
+        `Found "${conf}". ITI VPAT® 2.5Rev defines standard conformance terms (${OFFICIAL_CONFORMANCE_LEVELS.join(', ')}, plus official cross-references such as "See WCAG 2.x section") and expects any alternate terms to be explicitly explained in the report Notes.`,
         id,
-        'Replace with one of the exact ITI official conformance terms.'
+        'Replace with a standard ITI conformance term or explicitly define this custom term in the report Notes.'
       );
-    } else if (conf === 'Not Evaluated' && (level === 'A' || level === 'AA')) {
+    } else if (invalidScopedTerms.length > 0) {
       nonStandardTermCount++;
       add(
         'RF-03',
         'critical',
-        `Illegal "Not Evaluated" on Level ${level} Criterion ${id}`,
-        `"Not Evaluated" is ONLY permitted for WCAG Level AAA criteria under ITI VPAT® 2.5Rev rules.`,
+        `Non-Standard Scoped Conformance Term on ${id}`,
+        `Found undisclosed term(s) in scoped rating (${invalidScopedTerms.join(', ')}). ITI VPAT® 2.5Rev defines standard terms (${OFFICIAL_CONFORMANCE_LEVELS.join(', ')}) and expects any alternate terms to be disclosed in Notes.`,
+        id,
+        'Replace scoped conformance terms with standard ITI terms or disclose them in Notes.'
+      );
+    } else if ((conf === 'Not Evaluated' && level !== 'AAA') || hasImproperScopedNotEval) {
+      nonStandardTermCount++;
+      add(
+        'RF-03',
+        'critical',
+        `Improper "Not Evaluated" on Required Criterion ${id}`,
+        `"Not Evaluated" is ONLY permitted for WCAG Level AAA criteria under ITI VPAT® 2.5Rev instructions (not ${level ? `WCAG Level ${level}` : 'Section 508 / EN 301 549'}).`,
         id,
         'Evaluate this criterion and assign Supports, Partially Supports, Does Not Support, or Not Applicable.'
       );
@@ -620,7 +941,7 @@ export function lintACR(acr, axeJson = null, referenceDateStr = null, options = 
     const isDefect = conf === 'Partially Supports' || conf === 'Does Not Support';
     const isNA = conf === 'Not Applicable';
     const isBoilerplate = BOILERPLATE_REMARKS.some((rx) => rx.test(remarks));
-    if ((isDefect && (remarks.length < 25 || isBoilerplate)) || (isNA && (remarks.length < 12 || isBoilerplate))) {
+    if (!isObsoleteRow && !isCrossRef && ((isDefect && (remarks.length < 25 || isBoilerplate)) || (isNA && (remarks.length < 12 || isBoilerplate)))) {
       blankOrBoilerplateCount++;
       add(
         'RF-02',
@@ -634,45 +955,70 @@ export function lintACR(acr, axeJson = null, referenceDateStr = null, options = 
       );
     }
 
-    // RF-04: Misused "Not Applicable" on Core Web UI Criteria
-    // Respect Section 508 E207.2 exception: 2.4.2 (Page Titled) & 2.4.5 (Multiple Ways) are N/A for non-web desktop software.
-    const isDesktopNonWeb = /\b(desktop|ide|editor|non-web\s+software|wpf|native\s+app|windows\s+app|macos\s+app)\b/i.test(
-      `${meta.productName || ''} ${meta.productDescription || ''} ${remarks}`
+    // RF-04: Procurement Risk Heuristic for "Not Applicable" on Core Criteria (edition-specific & per-scope checked)
+    const rowScope = String(e.scope || '').trim() || (/^Software\s*:/i.test(remarks) ? 'Software' : '');
+    const hasWebNaScope = scopeRatings.some(
+      (sr) => /^web\b/i.test(String(sr?.scope || '')) && String(sr?.conformance || '') === 'Not Applicable'
     );
-    if (conf === 'Not Applicable' && CORE_WEB_CRITERIA.has(id) && !(isDesktopNonWeb && (id === '2.4.2' || id === '2.4.5'))) {
+    const naScopeRatings = scopeRatings.filter((sr) => String(sr?.conformance || '') === 'Not Applicable');
+    const rowConfExempt =
+      naScopeRatings.length > 0 && !rowScope
+        ? naScopeRatings.every((sr) => isNonWebExemptForEdition(id, editionId, meta, remarks, String(sr.scope || '')))
+        : isNonWebExemptForEdition(id, editionId, meta, remarks, rowScope);
+    const shouldFlagNa =
+      !isObsoleteRow &&
+      CORE_WEB_CRITERIA.has(id) &&
+      ((conf === 'Not Applicable' && !rowConfExempt) ||
+        (hasWebNaScope && !isNonWebExemptForEdition(id, editionId, meta, remarks, 'Web')));
+    if (shouldFlagNa) {
       coreNaViolations.push(id);
+      let scopeNote = '';
+      if (editionId === '508') {
+        scopeNote =
+          'Under Revised Section 508 E207.2 Exception 2, non-web software is exempt only from 2.4.1, 2.4.5, 3.2.3, and 3.2.4; 2.4.2 and 3.1.1 remain applicable via E207.2.1 word substitution (W3C WCAG2ICT provides informative guidance).';
+      } else if (editionId === 'EU') {
+        scopeNote =
+          'Under ETSI EN 301 549, Clause 9 (Web) and Clause 10 (Non-Web Documents) retain 2.4.2, while Clause 11 (Non-Web Software) marks 2.4.1, 2.4.2, 2.4.5, 3.1.2, 3.2.3, and 3.2.4 void—3.1.1 still applies to software.';
+      } else if (editionId === 'INT') {
+        scopeNote =
+          'INT covers both Revised Section 508 (E207.2 Exception 2 exempts only 2.4.1, 2.4.5, 3.2.3, 3.2.4 for non-web software; E207.2.1 retains 2.4.2 and 3.1.1) and EN 301 549 (Clause 11 excludes 2.4.2 and 3.1.2 for non-web software).';
+      } else {
+        scopeNote =
+          'WCAG Edition evaluates web content, where core criteria such as 2.4.2 and 3.1.1 generally apply (W3C WCAG2ICT is informative guidance for non-web ICT, not a web exemption).';
+      }
       add(
         'RF-04',
         'high',
-        `Suspicious "Not Applicable" on Core Web Criterion ${id}`,
-        `${id} (${sc?.name || ''}) applies to virtually every interactive web application. Marking it N/A triggers immediate buyer skepticism.`,
+        `Procurement Review Risk: "Not Applicable" on Core Criterion ${id}`,
+        `Heuristic check: ${id} (${sc?.name || ''}) commonly applies to interactive products, so marking it N/A requires clear component/scope justification. ${scopeNote}`,
         id,
-        'Verify whether this criterion genuinely cannot apply (e.g., pure headless API or non-web desktop software) or re-evaluate properly.'
+        'Verify applicability under your declared edition and product surfaces (Web, Non-Web Document, or Non-Web Software) and explain why the criterion is not relevant, or evaluate it directly.'
       );
     }
 
-    // RF-06: Banned Accessibility Overlay Claims
+    // RF-06: Accessibility Overlay Reliance Check (procurement risk heuristic — skips explicit negative mentions)
+    const overlayText = SCRUB_OVERLAY_NEGATIONS(remarks);
     for (const rx of OVERLAY_PATTERNS) {
-      if (rx.test(remarks)) {
+      if (rx.test(overlayText)) {
         overlayMentions.push(id);
         add(
           'RF-06',
           'critical',
-          `Banned Accessibility Overlay Claim in ${id}`,
-          `Remarks reference a third-party overlay/widget ("${remarks.match(rx)?.[0]}"). Universities and state agencies reject overlays as non-compliant under ADA Title II.`,
+          `Procurement Risk: Accessibility Overlay Reference in ${id}`,
+          `Remarks reference a third-party overlay/widget ("${overlayText.match(rx)?.[0]}"). Many institutional procurement reviewers treat reliance on overlay widgets as insufficient evidence of underlying WCAG conformance.`,
           id,
-          'Remove overlay claims and remediate the underlying DOM/code directly.'
+          'Verify conformance natively in the underlying DOM/code rather than relying on an overlay widget, or clarify if the overlay is explicitly not used.'
         );
         break;
       }
     }
 
-    // RF-08: Automated Evidence Contradiction Check
+    // RF-08: Automated Evidence Contradiction Check (skip obsolete/errata 4.1.1 Parsing)
     const liveEv = axeEvidence?.byCriterion.get(id);
     const openAutoNodes =
       (liveEv ? liveEv.violations.reduce((a, v) => a + v.nodeCount, 0) : 0) ||
       (e.autoEvidence?.violationNodes || 0);
-    if (openAutoNodes > 0 && conf === 'Supports') {
+    if (id !== '4.1.1' && openAutoNodes > 0 && conf === 'Supports') {
       contradictionItems.push(id);
       add(
         'RF-08',
@@ -684,8 +1030,8 @@ export function lintACR(acr, axeJson = null, referenceDateStr = null, options = 
       );
     }
 
-    // RF-09: Missing Remediation Roadmap for Partially/Does Not Support
-    if (conf === 'Partially Supports' || conf === 'Does Not Support') {
+    // RF-09: Missing Remediation Roadmap for Partially/Does Not Support (exclude obsolete 4.1.1 Parsing)
+    if (id !== '4.1.1' && (conf === 'Partially Supports' || conf === 'Does Not Support')) {
       const rem = e.remediation || {};
       const hasDate = Boolean(
         (rem.targetDate && String(rem.targetDate).trim()) ||
@@ -701,10 +1047,10 @@ export function lintACR(acr, axeJson = null, referenceDateStr = null, options = 
         add(
           'RF-09',
           'medium',
-          `Missing Remediation Plan on ${id} (${conf})`,
-          `No target remediation date and/or workaround/tracking ticket provided. Under ADA Title II, procurement officers require an actionable timeline for known gaps.`,
+          `Procurement Readiness Advisory: Missing Remediation Plan on ${id} (${conf})`,
+          `Advisory check: no target remediation date and/or workaround/tracking ticket was found in Remarks. While not mandated by WCAG or ADA Title II regulations directly, many enterprise and public-sector buyers request an actionable timeline or workaround for known gaps.`,
           id,
-          'Add a realistic target date (e.g., 2027-Q1 / v3.5) and a user workaround or engineering ticket ID.'
+          'Consider adding an estimated target date (e.g., 2027-Q1 / v3.5) and a user workaround or tracking reference if your buyers request a remediation roadmap.'
         );
       }
     }
@@ -731,24 +1077,41 @@ export function lintACR(acr, axeJson = null, referenceDateStr = null, options = 
       null,
       'List exact browsers, OS versions, automated tools (e.g., axe-core), and manual assistive technologies (e.g., NVDA 2025 + Chrome, VoiceOver + Safari, keyboard-only).'
     );
-  } else if (!hasManualAT) {
+  } else if (!hasManualAT && hasGenericManual) {
     add(
       'RF-05',
-      'critical',
-      'Automated-Only Testing Detected (No Screen Reader / Keyboard Matrix)',
-      `Evaluation methods ("${methodsText.slice(0, 140)}") do not document manual assistive-technology testing (NVDA, JAWS, VoiceOver, keyboard-only). Automated scans catch only ~30–40% of WCAG issues.`,
+      'medium',
+      'Advisory: Manual Testing Cited Without Named Assistive Technology Matrix',
+      `Evaluation methods ("${methodsText.slice(0, 140)}") mention manual or assistive-technology testing, but do not list specific screen readers, browsers, or OS versions. Institutional buyers often request named AT pairings.`,
+      null,
+      'List exact manual testing environments (e.g., NVDA + Chrome on Windows, VoiceOver + Safari on macOS, keyboard-only) in Evaluation Methods Used.'
+    );
+  } else if (!hasManualAT) {
+    const hasAutomatedToolMention = /\b(axe(?:-core)?|wave|lighthouse|pa11y|tenon|siteimprove|equalweb|accessibe|userway|automated(?:\s+scan|\s+testing)?|accessibility\s+scanner)\b/i.test(
+      methodsText
+    );
+    add(
+      'RF-05',
+      hasAutomatedToolMention ? 'critical' : 'high',
+      hasAutomatedToolMention
+        ? 'Automated-Only Testing Detected (No Screen Reader / Keyboard Matrix)'
+        : 'Missing Named Assistive Technology & Keyboard Verification Details',
+      hasAutomatedToolMention
+        ? `Evaluation methods ("${methodsText.slice(0, 140)}") reference automated scanning without documenting manual assistive-technology testing (NVDA, JAWS, VoiceOver, keyboard-only). Automated scans catch only ~30–40% of WCAG issues.`
+        : `Evaluation methods ("${methodsText.slice(0, 140)}") do not document specific manual testing environments or assistive technologies (e.g., NVDA, JAWS, VoiceOver, TalkBack, keyboard-only). Institutional buyers typically require named AT/browser/OS verification details.`,
       null,
       'Perform manual keyboard + screen-reader testing on core user flows and document exact OS/browser/AT versions in Evaluation Methods.'
     );
   }
 
+  const overlayMethodsText = SCRUB_OVERLAY_NEGATIONS(methodsText);
   for (const rx of OVERLAY_PATTERNS) {
-    if (rx.test(methodsText)) {
+    if (rx.test(overlayMethodsText)) {
       add(
         'RF-06',
         'critical',
-        'Accessibility Overlay Referenced in Evaluation Methods',
-        `Evaluation methods cite an overlay/widget ("${methodsText.match(rx)?.[0]}"). This is an automatic red flag for ADA Title II buyers.`,
+        'Procurement Risk: Accessibility Overlay Referenced in Evaluation Methods',
+        `Evaluation methods cite an overlay/widget ("${overlayMethodsText.match(rx)?.[0]}"). Institutional procurement reviewers commonly treat reliance on overlay widgets as insufficient evidence of underlying WCAG conformance.`,
         null,
         'Remove reliance on overlay widgets and test native product DOM.'
       );
@@ -887,6 +1250,7 @@ export function lintACR(acr, axeJson = null, referenceDateStr = null, options = 
       duplicateIds,
       conflictingDuplicateIds,
       unknownIds: [...new Set(unknownIds)],
+      outOfSubsetIds: [...new Set(outOfSubsetIds)],
       wcagTotal: wcagEntries.length,
       supports: wcagEntries.filter((e) => e.conformance === 'Supports').length,
       partiallySupports: wcagEntries.filter((e) => e.conformance === 'Partially Supports').length,

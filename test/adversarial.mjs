@@ -8,8 +8,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { WCAG_CRITERIA } from '../site/core/catalog.mjs';
-import { lintACR, diffACRs } from '../site/core/engine.mjs';
+import { WCAG_CRITERIA, getCriteriaForEdition } from '../site/core/catalog.mjs';
+import {
+  lintACR,
+  diffACRs,
+  SECTION_508_E207_2_NON_WEB_EXEMPT,
+  EN_301_549_CH11_NON_WEB_NA,
+  isExplicitNonWebSoftwareScope,
+  isNonWebExemptForEdition,
+} from '../site/core/engine.mjs';
 import { parseDocxVpat, parseOpenAcrYaml, parsePdfVpat } from '../site/core/importers.mjs';
 import { exportDocxBytes, exportAccessibleHtml } from '../site/core/exporters.mjs';
 
@@ -89,7 +96,8 @@ await test('A04: Partial table with only 5 clean entries fails RF-STRUCT-MISSING
   partial.entries = partial.entries.slice(0, 5);
   const res = lintACR(partial, null, REF_DATE);
   assertInvariants(res, 'A04');
-  assert.equal(res.stats.missingCount, 51);
+  // W3C WCAG 2.2 has 55 active Level A/AA criteria (excluding removed 4.1.1); 55 - 5 = 50 missing.
+  assert.equal(res.stats.missingCount, 50);
   assert.equal(res.verdict, 'LIKELY REJECTED');
 });
 
@@ -315,10 +323,10 @@ await test('A16: parsePdfVpat handles corrupt/image-only PDFs cleanly and parses
   const scannedPdf = buildPdf('BT /F1 10 Tf 40 500 Td (Scanned Cover Page Only) Tj ET');
   await assert.rejects(() => parsePdfVpat(scannedPdf, 'scanned.pdf'), /Could not extract structured VPAT criteria rows/i);
 
-  // Multi-line Evaluation Methods with AT on line 2 + centered headers + UTC Month-Year date + Desktop IDE 2.4.2 N/A
+  // Multi-line Evaluation Methods with AT on line 2 + centered headers + UTC Month-Year date + spaced PDF criterion IDs (1 .3.1 / 1 .3.2)
   const realLayoutOps = [
     'BT', '/F1 10 Tf',
-    '1 0 0 1 36 560 Tm (Name of Product/Version: Studio Desktop IDE 2026.1) Tj',
+    '1 0 0 1 36 560 Tm (Name of Product/Version: Studio Desktop Client 2026.1) Tj',
     '1 0 0 1 36 544 Tm (Report Date: November 2025) Tj',
     '1 0 0 1 36 528 Tm (Evaluation Methods Used: Combination of automated axe-core and manual testing against applicable) Tj',
     '1 0 0 1 36 512 Tm (WCAG 2.1 criteria using NVDA 2025 with Chrome and VoiceOver on macOS.) Tj',
@@ -330,23 +338,26 @@ await test('A16: parsePdfVpat handles corrupt/image-only PDFs cleanly and parses
     '1 0 0 1 36 420 Tm (1.1.1 Non-text Content) Tj',
     '1 0 0 1 350 420 Tm (Supports) Tj',
     '1 0 0 1 480 420 Tm (All icons provide descriptive accessible names.) Tj',
-    '1 0 0 1 36 400 Tm (2.4.2 Page Titled) Tj',
-    '1 0 0 1 350 400 Tm (Not Applicable) Tj',
-    '1 0 0 1 480 400 Tm (Non-web desktop IDE software under Section 508 E207.2.) Tj',
-    '1 0 0 1 36 380 Tm (4.1.2 Name, Role, Value) Tj',
+    '1 0 0 1 36 400 Tm (1.3.1 Info and Relationships) Tj',
+    '1 0 0 1 350 400 Tm (Partially Supports) Tj',
+    '1 0 0 1 480 400 Tm (Partial support in visual stylesheet editor; Target: 2027-Q1, Workaround: XML text view.) Tj',
+    '1 0 0 1 36 380 Tm (1.3.2 Meaningful Sequence) Tj',
     '1 0 0 1 350 380 Tm (Supports) Tj',
-    '1 0 0 1 480 380 Tm (All custom toolbar controls expose ARIA roles.) Tj',
+    '1 0 0 1 480 380 Tm (Reading order verified with NVDA and VoiceOver.) Tj',
     'ET',
   ].join('\n');
-  const parsed = await parsePdfVpat(buildPdf(realLayoutOps), 'desktop-ide.pdf');
+  const parsed = await parsePdfVpat(buildPdf(realLayoutOps), 'desktop-client.pdf');
   assert.equal(parsed.meta.reportDate, '2025-11-01');
   assert.equal(parsed.meta.wcagVersion, '2.1');
   assert.ok(/NVDA.*VoiceOver/i.test(parsed.meta.evaluationMethods.join(' ')));
   assert.equal(parsed.entries.length, 3);
+  assert.equal(parsed.entries[1].criterionId, '1.3.1');
+  assert.equal(parsed.entries[1].conformance, 'Partially Supports');
+  assert.equal(parsed.entries[2].criterionId, '1.3.2');
+  assert.equal(parsed.entries[2].conformance, 'Supports');
   assert.ok(parsed.entries[0].remarks.includes('descriptive accessible names'));
   const lint = lintACR(parsed, null, '2026-12-24');
   assert.ok(!lint.findings.some((f) => f.ruleId === 'RF-05'), 'Multi-line NVDA/VoiceOver Evaluation Methods false-triggered RF-05!');
-  assert.ok(!lint.findings.some((f) => f.ruleId === 'RF-04'), 'Non-web desktop IDE 2.4.2 N/A false-triggered RF-04!');
 });
 
 await test('A17: parseDocxVpat skips summary-only Level table when full Remarks table exists', async () => {
@@ -398,6 +409,359 @@ await test('A17: parseDocxVpat skips summary-only Level table when full Remarks 
   const parsed = await parseDocxVpat(zip, 'clinical-style.docx');
   assert.equal(parsed.entries.length, 1);
   assert.equal(parsed.entries[0].conformance, 'Partially Supports');
+});
+
+await test('A18: Section 508 E207.2 Exception 2 & EN 301 549 Clause 11 non-web exemptions (positive & negative scope checks)', () => {
+  // Exact statutory set for Revised Section 508 E207.2 Exception 2
+  assert.deepEqual([...SECTION_508_E207_2_NON_WEB_EXEMPT].sort(), ['2.4.1', '2.4.5', '3.2.3', '3.2.4']);
+  assert.ok(!SECTION_508_E207_2_NON_WEB_EXEMPT.has('2.4.2'), '2.4.2 is NOT exempted by Section 508 E207.2!');
+  assert.ok(!SECTION_508_E207_2_NON_WEB_EXEMPT.has('3.1.1'), '3.1.1 is NOT exempted by Section 508 E207.2!');
+  assert.deepEqual([...EN_301_549_CH11_NON_WEB_NA].sort(), ['2.4.1', '2.4.2', '2.4.5', '3.1.2', '3.2.3', '3.2.4']);
+  assert.ok(!EN_301_549_CH11_NON_WEB_NA.has('3.1.1'), '3.1.1 still applies to non-web software under EN 301 549 / WCAG2ICT!');
+
+  // Negative scope tests: web editors, cloud IDEs, bare "editor"/"IDE"/"desktop", hybrid apps, negated desktop, and PDF documents must NOT be treated as non-web software
+  assert.equal(isExplicitNonWebSoftwareScope({ productName: 'Cloud Web Editor IDE', productDescription: 'Browser-based collaborative code editor.' }), false);
+  assert.equal(isExplicitNonWebSoftwareScope({ productName: 'Acme Markdown Editor', productDescription: 'Rich text editor for documents.' }), false);
+  assert.equal(isExplicitNonWebSoftwareScope({ productName: 'Desktop Client & Web App', productDescription: 'Hybrid SaaS web application and desktop client.' }), false);
+  assert.equal(isExplicitNonWebSoftwareScope({ productName: 'Suite', productDescription: 'Web and desktop client.' }), false);
+  assert.equal(isExplicitNonWebSoftwareScope({ productName: 'Suite', productDescription: 'Web + desktop client.' }), false);
+  assert.equal(isExplicitNonWebSoftwareScope({ productType: 'hybrid', productName: 'Desktop Client' }), false);
+  assert.equal(isExplicitNonWebSoftwareScope({ productType: 'non-web-software', productName: 'Desktop Client', notes: 'Desktop client excluded.' }), false);
+  assert.equal(isExplicitNonWebSoftwareScope({ productType: 'non-web-software', productName: 'Annual Report', productDescription: 'PDF-only document.' }), false);
+  assert.equal(isExplicitNonWebSoftwareScope({ productName: 'Suite', productDescription: 'Browser version and desktop client.' }), false);
+  assert.equal(isExplicitNonWebSoftwareScope({ productName: 'Portal', productDescription: 'HTML pages served over HTTPS. No desktop client.' }), false);
+  assert.equal(isExplicitNonWebSoftwareScope({ productName: 'Portal', productDescription: 'Online HTML pages.' }, 'The desktop client is excluded from this report.'), false);
+  assert.equal(isExplicitNonWebSoftwareScope({ productName: 'Annual Report', productDescription: 'A PDF document, not a web application.' }), false);
+  assert.equal(isExplicitNonWebSoftwareScope({ productName: 'Zoom Desktop Client', scopeUrls: ['https://app.example.com'] }), false);
+  assert.equal(isExplicitNonWebSoftwareScope({ productType: 'non-web-software', productName: 'Web Editor & Desktop Client', scopeUrls: ['https://editor.example.com'] }), false);
+
+  // Positive scope tests: affirmative standalone non-web software (desktop or native mobile) without web-app surfaces
+  const nonWebMeta = { productName: 'Zoom Desktop Client v6.0.0 for Windows', productDescription: 'Native Windows desktop application.' };
+  assert.equal(isExplicitNonWebSoftwareScope(nonWebMeta, 'The product is not a web application.'), true);
+  assert.equal(isExplicitNonWebSoftwareScope({ productName: 'StyleVision 2023', notes: 'Only the sections for SOFTWARE Conformance' }), true);
+  assert.equal(isExplicitNonWebSoftwareScope({ productName: 'Field App', productDescription: 'Standalone native Android app with no web content.' }), true);
+
+  // Scope separation across 508 / EU / INT / WCAG
+  assert.equal(isNonWebExemptForEdition('2.4.5', '508', nonWebMeta), true);
+  assert.equal(isNonWebExemptForEdition('2.4.2', '508', nonWebMeta), false);
+  assert.equal(isNonWebExemptForEdition('3.1.1', '508', nonWebMeta), false);
+  assert.equal(isNonWebExemptForEdition('2.4.2', 'EU', nonWebMeta), true);
+  assert.equal(isNonWebExemptForEdition('3.1.1', 'EU', nonWebMeta), false);
+  assert.equal(isNonWebExemptForEdition('2.4.2', 'INT', nonWebMeta), false);
+  assert.equal(isNonWebExemptForEdition('2.4.2', 'WCAG', nonWebMeta), false);
+
+  // End-to-end lintACR checks
+  const makeAcr = (edition, metaOverride, criterionId, remarks) => {
+    const sample = readSampleJson('courseflow-v34-acr.json');
+    sample.meta = { ...sample.meta, ...metaOverride, edition, scopeUrls: metaOverride.scopeUrls || [] };
+    const row = sample.entries.find((e) => e.criterionId === criterionId);
+    row.conformance = 'Not Applicable';
+    row.remarks = remarks;
+    return sample;
+  };
+
+  // 1) Section 508 non-web software marking 2.4.2 or 3.1.1 N/A -> MUST flag RF-04 (NOT exempted by E207.2)
+  const r508_242 = lintACR(makeAcr('508', nonWebMeta, '2.4.2', 'Non-web desktop software.'), null, REF_DATE);
+  assert.ok(r508_242.findings.some((f) => f.ruleId === 'RF-04' && f.criterionId === '2.4.2'), '508 non-web 2.4.2 N/A must NOT be silently exempted by E207.2');
+
+  const r508_311 = lintACR(makeAcr('508', nonWebMeta, '3.1.1', 'The product is not a web application.'), null, REF_DATE);
+  assert.ok(r508_311.findings.some((f) => f.ruleId === 'RF-04' && f.criterionId === '3.1.1'), '508 non-web 3.1.1 N/A must NOT be silently exempted by E207.2');
+
+  // 2) EN 301 549 (EU) explicit non-web software marking 2.4.2 N/A -> NO RF-04, while 3.1.1 N/A -> MUST flag RF-04
+  const rEu_242 = lintACR(makeAcr('EU', nonWebMeta, '2.4.2', 'Non-web software excluded under EN 301 549 Clause 11.'), null, REF_DATE);
+  assert.ok(!rEu_242.findings.some((f) => f.ruleId === 'RF-04' && f.criterionId === '2.4.2'), 'EU non-web 2.4.2 N/A should not trigger RF-04');
+
+  const rEu_311 = lintACR(makeAcr('EU', nonWebMeta, '3.1.1', 'The product is not a web application.'), null, REF_DATE);
+  assert.ok(rEu_311.findings.some((f) => f.ruleId === 'RF-04' && f.criterionId === '3.1.1'), 'EU non-web 3.1.1 N/A must still trigger RF-04');
+
+  // 3) Web editor / online IDE on EU edition marking 2.4.2 N/A -> MUST flag RF-04 (never falsely exempted!)
+  const webEditorMeta = { productName: 'Online Code Editor IDE', productDescription: 'Web-based collaborative code editor.' };
+  const rWebEd = lintACR(makeAcr('EU', webEditorMeta, '2.4.2', 'Editor canvas handles layout dynamically.'), null, REF_DATE);
+  assert.ok(rWebEd.findings.some((f) => f.ruleId === 'RF-04' && f.criterionId === '2.4.2'), 'Web editor 2.4.2 N/A must NOT be misclassified as non-web software!');
+});
+
+await test('A19: WCAG 2.0 (38) / 2.1 (50) / 2.2 (55 active) / unknown, 4.1.1 obsolete, ITI cross-refs, Not Evaluated on 508, and generic manual AT', () => {
+  // 1) Active criteria counts per WCAG version
+  assert.equal(getCriteriaForEdition('WCAG', { wcagVersion: '2.0' }).flatMap((g) => g.criteria).length, 38);
+  assert.equal(getCriteriaForEdition('WCAG', { wcagVersion: '2.1' }).flatMap((g) => g.criteria).length, 50);
+  assert.equal(getCriteriaForEdition('WCAG', { wcagVersion: '2.2', excludeObsolete: true }).flatMap((g) => g.criteria).length, 55);
+
+  // 2) W3C WCAG 2.2 ACR omitting removed 4.1.1 MUST score 100/100 without false RF-STRUCT-MISSING
+  const v22No411 = readSampleJson('courseflow-v34-acr.json');
+  v22No411.meta.edition = 'WCAG';
+  v22No411.meta.wcagVersion = '2.2';
+  v22No411.entries = v22No411.entries.filter((e) => WCAG_IDS.has(e.criterionId) && e.criterionId !== '4.1.1');
+  const res22 = lintACR(v22No411, null, REF_DATE);
+  assert.equal(res22.score, 100);
+  assert.equal(res22.stats.missingCount, 0);
+
+  // 3) WCAG 2.0 ACR (38 rows) MUST NOT demand 2.1/2.2 rows
+  const v20 = readSampleJson('courseflow-v34-acr.json');
+  const v20Ids = new Set(getCriteriaForEdition('WCAG', { wcagVersion: '2.0' }).flatMap((g) => g.criteria.map((c) => c.id)));
+  v20.meta.edition = 'WCAG';
+  v20.meta.wcagVersion = '2.0';
+  v20.entries = v20.entries.filter((e) => v20Ids.has(e.criterionId));
+  const res20 = lintACR(v20, null, REF_DATE);
+  assert.equal(res20.wcagVersion, '2.0');
+  assert.equal(res20.stats.missingCount, 0);
+  assert.equal(res20.score, 100);
+
+  // 4) Unknown WCAG version fires RF-STRUCT high advisory without fabricating missing 2.1/2.2 criteria
+  const vUnk = structuredClone(v20);
+  vUnk.meta.wcagVersion = 'unknown';
+  vUnk.meta.notes = 'Vendor report.';
+  vUnk.meta.evaluationMethods = ['Manual keyboard-only and NVDA screen reader audit.'];
+  const resUnk = lintACR(vUnk, null, REF_DATE);
+  assert.equal(resUnk.wcagVersion, 'unknown');
+  assert.equal(resUnk.stats.missingCount, 0);
+  assert.ok(resUnk.findings.some((f) => f.ruleId === 'RF-STRUCT' && f.title.includes('Undetermined WCAG Version')));
+
+  // 5) Official ITI cross-references on 602.3 / 12.1.2 / 12.2.4 allowed; Not Evaluated on 508 302.1 rejected
+  const intSample = readSampleJson('courseflow-v34-acr.json');
+  for (const cid of ['602.3', '12.1.2', '12.2.4']) {
+    const row = intSample.entries.find((e) => e.criterionId === cid);
+    row.conformance = 'See WCAG 2.1 section';
+    row.remarks = 'See information in WCAG section';
+  }
+  const intOk = lintACR(intSample, null, REF_DATE);
+  assert.ok(!intOk.findings.some((f) => f.ruleId === 'RF-03'), 'Official ITI cross-ref wrongly flagged RF-03!');
+
+  const bad508 = structuredClone(intSample);
+  bad508.entries.find((e) => e.criterionId === '302.1').conformance = 'Not Evaluated';
+  const bad508Res = lintACR(bad508, null, REF_DATE);
+  assert.ok(bad508Res.findings.some((f) => f.ruleId === 'RF-03' && f.criterionId === '302.1'), 'Not Evaluated on 508 302.1 must trigger critical RF-03!');
+
+  // 6) Generic manual testing phrase without named AT -> medium Advisory (never Critical Automated-Only); official AAA/EN Ch.9 not unknown
+  const genericAt = readSampleJson('courseflow-v34-acr.json');
+  genericAt.meta.evaluationMethods = ['Evaluated via automated scans and manual testing with assistive technologies.'];
+  genericAt.meta.assistiveTechMatrix = [];
+  genericAt.entries.push({ criterionId: '9.1.1.1', conformance: 'Supports', remarks: 'Mapped EN clause.' });
+  const genericRes = lintACR(genericAt, null, REF_DATE);
+  assert.ok(genericRes.findings.some((f) => f.ruleId === 'RF-05' && f.severity === 'medium'));
+  assert.ok(!genericRes.findings.some((f) => f.ruleId === 'RF-05' && f.severity === 'critical'));
+  assert.ok(!genericRes.findings.some((f) => f.ruleId === 'RF-STRUCT-UNKNOWN'));
+});
+
+const buildSinglePagePdf = async (ops, extraStream = '') => {
+  const zlib = await import('node:zlib');
+  const streamData = zlib.default.deflateSync(Buffer.from(ops + extraStream, 'latin1'));
+  const objs = [
+    Buffer.from('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n', 'latin1'),
+    Buffer.from('2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n', 'latin1'),
+    Buffer.from('3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 792 612] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n', 'latin1'),
+    Buffer.from('4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n', 'latin1'),
+    Buffer.concat([Buffer.from(`5 0 obj\n<< /Length ${streamData.length} /Filter /FlateDecode >>\nstream\n`, 'latin1'), streamData, Buffer.from('\nendstream\nendobj\n', 'latin1')]),
+  ];
+  const header = Buffer.from('%PDF-1.4\n', 'latin1');
+  const parts = [header]; const offsets = [0]; let pos = header.length;
+  for (const o of objs) { offsets.push(pos); parts.push(o); pos += o.length; }
+  let xref = `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objs.length; i++) xref += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  parts.push(Buffer.from(xref + `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${pos}\n%%EOF\n`, 'latin1'));
+  return Buffer.concat(parts);
+};
+
+await test('A20: PDF & DOCX parsers handle Supports with exceptions, multi-scope collapse, BrM supports prose, vector grid, repeated headers, & Altova 1.3.1 (REG-ALTOVA-01)', async () => {
+
+  // Vector bordered 3-column table with vertically-centered remark starting slightly above col0,
+  // "Supports with exceptions", multi-scope Web/Software/Closed: N/A, and "BrM supports" in Remarks
+  const rects = [
+    '36 470 720 30 re S',
+    '36 400 720 70 re S',
+    '36 330 720 70 re S',
+    '36 260 720 70 re S',
+    '367 260 1 240 re S',
+    '512 260 1 240 re S',
+  ].join('\n');
+  const ops = [
+    rects,
+    '\nBT /F1 10 Tf',
+    '1 0 0 1 36 560 Tm (Name of Product/Version: VectorApp v4.2) Tj',
+    '1 0 0 1 40 480 Tm (Criteria) Tj',
+    '1 0 0 1 374 480 Tm (Conformance Level) Tj',
+    '1 0 0 1 520 480 Tm (Remarks and Explanations) Tj',
+    // Row 1 (y 400..470): Supports with exceptions + vertically-centered remark above col0 Y
+    '1 0 0 1 520 458 Tm (Minor alt-text exception on hero chart.) Tj',
+    '1 0 0 1 40 440 Tm (1.1.1 Non-text Content) Tj',
+    '1 0 0 1 374 440 Tm (Supports with exceptions) Tj',
+    // Row 2 (y 330..400): Multi-scope Web/Software Partially Supported + Closed N/A + "BrM supports" prose in Remarks
+    '1 0 0 1 40 385 Tm (1.3.1 Info and Relationships) Tj',
+    '1 0 0 1 374 385 Tm (Web: Partially Supported) Tj',
+    '1 0 0 1 374 370 Tm (Software: Partially Supported) Tj',
+    '1 0 0 1 374 355 Tm (Closed: Not Applicable) Tj',
+    '1 0 0 1 520 385 Tm (BrM supports tables in main views.) Tj',
+    // Row 3 (y 260..330): Spaced Altova-style criterion ID 1 .3.2
+    '1 0 0 1 40 300 Tm (1 .3.2 Meaningful Sequence) Tj',
+    '1 0 0 1 374 300 Tm (Supports) Tj',
+    '1 0 0 1 520 300 Tm (Reading sequence verified.) Tj',
+    // Page footer number outside table (must NOT corrupt row 3!)
+    '1 0 0 1 400 20 Tm (27) Tj',
+    'ET',
+  ].join('\n');
+
+  const parsed = await parsePdfVpat(await buildSinglePagePdf(ops), 'vector-qa.pdf');
+  assert.equal(parsed.entries.length, 3);
+  assert.equal(parsed.entries.every((e) => e.manualVerified === false), true, 'PDF rows must NEVER auto-stamp manualVerified: true!');
+  assert.equal(parsed.entries[0].conformance, 'Partially Supports', 'Supports with exceptions must map to Partially Supports!');
+  assert.ok(parsed.entries[0].remarks.includes('Minor alt-text exception'), 'Vertically centered remark lost or migrated!');
+  assert.equal(parsed.entries[1].conformance, 'Partially Supports', 'Closed: Not Applicable must not swallow Web/Software Partially Supported!');
+  assert.equal(parsed.entries[1].scopeRatings.length, 3);
+  assert.ok(parsed.entries[1].remarks.includes('BrM supports'), 'Remarks prose corrupted or leaked!');
+  assert.equal(parsed.entries[2].criterionId, '1.3.2');
+  assert.equal(parsed.entries[2].conformance, 'Supports');
+
+  // REG-ALTOVA-01: real altova_vpat.pdf regression if present in TEMP
+  const altovaPath = path.join(process.env.TEMP || 'C:/Users/TC/AppData/Local/Temp', 'vpat-audit', 'altova_vpat.pdf');
+  if (fs.existsSync(altovaPath)) {
+    const altova = await parsePdfVpat(fs.readFileSync(altovaPath), 'altova_vpat.pdf');
+    assert.equal(altova.entries.find((e) => e.criterionId === '1.3.1')?.conformance, 'Partially Supports');
+    assert.equal(altova.entries.find((e) => e.criterionId === '1.3.2')?.conformance, 'Supports');
+  }
+});
+
+await test('A21: Split 2-band PDF headers, centered-Remarks multi-scope vector grid, YAML blank scope, EU scoped NA & unknown version', async () => {
+  // Split 2-band header (Shadow Health pattern) + centered Remarks header with scoped text inside Col 2
+  const rects = [
+    '36 442 720 20 re S',
+    '36 422 720 20 re S',
+    '36 360 720 62 re S',
+    '36 280 720 80 re S',
+    '36 200 720 80 re S',
+    '36 130 720 70 re S',
+    '371 130 1 332 re S',
+    '505 130 1 332 re S',
+  ].join('\n');
+
+  const ops = [
+    rects,
+    '\nBT /F1 10 Tf',
+    '1 0 0 1 36 550 Tm (Name of Product/Version: LandscapeApp v2.0) Tj',
+    // Header split across two horizontal lines (WCAG 2.1 + Checkpoint)
+    '1 0 0 1 42 448 Tm (WCAG 2.1) Tj',
+    '1 0 0 1 383 448 Tm (Conformance) Tj',
+    '1 0 0 1 560 448 Tm (Remarks and Explanations) Tj',
+    '1 0 0 1 42 428 Tm (Checkpoint) Tj',
+    '1 0 0 1 383 428 Tm (Level) Tj',
+    // Row 1: Col 2 starts at 508 (< centered Remarks 560!) with Web: Not Applicable
+    '1 0 0 1 42 400 Tm (1.1.1 Non-text Content) Tj',
+    '1 0 0 1 375 400 Tm (Web: Supports) Tj',
+    '1 0 0 1 508 400 Tm (Web: Not Applicable elsewhere; alt text on main UI.) Tj',
+    // Row 2: Electronic Docs: followed immediately by Software:
+    '1 0 0 1 42 320 Tm (1.3.1 Info and Relationships) Tj',
+    '1 0 0 1 375 320 Tm (Web: Partially Supports Electronic Docs: Software:) Tj',
+    '1 0 0 1 508 320 Tm (Web: Table headers missing on mobile settings.) Tj',
+    // Row 3: 12.1.2 conditional parenthetical
+    '1 0 0 1 42 240 Tm (12.1.2 Accessible product documentation) Tj',
+    '1 0 0 1 375 240 Tm (See WCAG 2.x section \\(If not authoring tool, enter Not Applicable\\)) Tj',
+    '1 0 0 1 508 240 Tm (See WCAG 2.x section.) Tj',
+    // Row 4: Incomplete multi-scope with Not Evaluated + blank
+    '1 0 0 1 42 165 Tm (1.4.1 Use of Color) Tj',
+    '1 0 0 1 375 165 Tm (Web: Not Evaluated) Tj',
+    '1 0 0 1 375 152 Tm (Software:) Tj',
+    '1 0 0 1 508 165 Tm (Pending software review.) Tj',
+    'ET',
+  ].join('\n');
+
+  const pdfAcr = await parsePdfVpat(await buildSinglePagePdf(ops), 'landscape-split.pdf');
+  assert.equal(pdfAcr.entries.length, 4);
+  assert.equal(pdfAcr.entries[0].conformance, 'Supports');
+  assert.ok(pdfAcr.entries[0].remarks.includes('Web: Not Applicable'), 'Col 2 text starting before centered header leaked into Col 1!');
+  assert.equal(pdfAcr.entries[1].conformance, 'Partially Supports');
+  assert.equal(pdfAcr.entries[1].scopeRatings.length, 3);
+  assert.equal(pdfAcr.entries[2].criterionId, '12.1.2');
+  assert.equal(pdfAcr.entries[2].conformance, 'See WCAG 2.x section');
+  assert.equal(pdfAcr.entries[3].conformance, 'Needs Manual Review');
+  const neLint = lintACR(pdfAcr);
+  assert.equal(neLint.findings.some((f) => f.ruleId === 'RF-03' && f.criterionId === '1.4.1'), true);
+  assert.equal(neLint.findings.some((f) => f.ruleId === 'RF-03' && f.criterionId === '12.1.2'), false);
+
+  // YAML blank sub-scope must mark manualVerified: false
+  const yamlAcr = parseOpenAcrYaml(
+    'title: BlankScopeTest\nchapters:\n  - num: 1.1.1\n    components:\n      - name: Web\n        level: supports\n      - name: Software\n        level: \n',
+    'blank-scope.yaml'
+  );
+  assert.equal(yamlAcr.entries[0].manualVerified, false);
+
+  // EU hybrid Software-scoped 2.4.2 N/A must be exempt from RF-04
+  const euHybrid = lintACR({
+    meta: { productName: 'HybridApp', edition: 'EU', wcagVersion: '2.1', productType: 'hybrid', reportDate: '2026-12-01' },
+    entries: [
+      {
+        criterionId: '2.4.2',
+        conformance: 'Not Applicable',
+        remarks: 'Applies only to non-web software client.',
+        manualVerified: true,
+        scopeRatings: [{ scope: 'Software', conformance: 'Not Applicable' }],
+      },
+    ],
+  });
+  assert.equal(euHybrid.stats.coreNaViolations.includes('2.4.2'), false);
+
+  // Unknown WCAG version label must not assert WCAG 2.2
+  const unknownGroups = getCriteriaForEdition('WCAG', { wcagVersion: 'unknown' });
+  assert.equal(unknownGroups[0].standard.includes('2.2'), false);
+});
+
+await test('A22: Codex adversarial regressions (Does not Supports, 302.1Without, VPAT 2.4 WCAG 2.0, Ricoh N/A ratio, 4.1.1 RF-09)', async () => {
+  // 1. "Does not Supports" must NEVER invert to "Supports"
+  const dnsPdf = await parsePdfVpat(
+    await buildSinglePagePdf([
+      '36 460 720 30 re S',
+      '36 380 720 80 re S',
+      '36 300 720 80 re S',
+      '36 220 720 80 re S',
+      '270 220 1 270 re S',
+      '430 220 1 270 re S',
+      'BT /F1 10 Tf',
+      '1 0 0 1 36 560 Tm (Product Accessibility Conformance Report) Tj',
+      '1 0 0 1 36 545 Tm (Based on VPAT 2.4) Tj',
+      '1 0 0 1 36 530 Tm (Applicable Standards: WCAG 2.0 A and AA) Tj',
+      '1 0 0 1 40 470 Tm (Criteria) Tj',
+      '1 0 0 1 280 470 Tm (Conformance Level) Tj',
+      '1 0 0 1 440 470 Tm (Remarks and Explanations) Tj',
+      '1 0 0 1 40 420 Tm (1.4.3 Contrast) Tj',
+      '1 0 0 1 280 420 Tm (Software: Does not Supports) Tj',
+      '1 0 0 1 440 420 Tm (Low contrast UI.) Tj',
+      '1 0 0 1 40 340 Tm (302.1Without Vision) Tj',
+      '1 0 0 1 280 340 Tm (Supports) Tj',
+      '1 0 0 1 440 340 Tm (Screen reader mode supported.) Tj',
+      '1 0 0 1 40 260 Tm (504.3 Prompts) Tj',
+      '1 0 0 1 280 260 Tm (Does Not Support) Tj',
+      '1 0 0 1 440 260 Tm (Authoring prompts missing.) Tj',
+      'ET',
+    ].join('\n')),
+    'codex-r3-reg.pdf'
+  );
+  assert.equal(dnsPdf.meta.wcagVersion, '2.0');
+  assert.equal(dnsPdf.entries.find((e) => e.criterionId === '1.4.3')?.conformance, 'Does Not Support');
+  assert.equal(dnsPdf.entries.find((e) => e.criterionId === '302.1')?.conformance, 'Supports');
+  assert.equal(dnsPdf.entries.find((e) => e.criterionId === '504.3')?.conformance, 'Does Not Support');
+
+  // 2. Ricoh-style 508 aggregate N/A check excludes exempt 2.4.1/2.4.5/3.2.3/3.2.4 software rows
+  const entries10 = Array.from({ length: 10 }, (_, idx) => {
+    const id = ['2.4.1', '2.4.5', '3.2.3', '3.2.4', '1.1.1', '1.3.1', '1.4.3', '2.1.1', '3.3.1', '4.1.2'][idx];
+    const isExempt = idx < 4;
+    const isExtraNa = idx === 4 || idx === 5;
+    return {
+      criterionId: id,
+      conformance: isExempt || isExtraNa ? 'Not Applicable' : 'Supports',
+      remarks: isExempt ? 'Software: Criterion does not apply to non-web software.' : 'Verified manually with NVDA + Chrome.',
+      manualVerified: true,
+    };
+  });
+  const naLint = lintACR({
+    meta: { productName: 'RicohStyle', edition: '508', wcagVersion: '2.0', reportDate: '2026-12-01', evaluationMethods: ['Specialist hardware inspection'] },
+    entries: entries10,
+  });
+  assert.equal(naLint.findings.some((f) => f.ruleId === 'RF-04' && /Excessive/.test(f.title)), false);
+  assert.equal(naLint.findings.some((f) => f.ruleId === 'RF-05' && /Automated-Only/.test(f.title)), false);
+
+  // 3. 4.1.1 Partially Supports must NOT trigger RF-09 current remediation roadmap request
+  const obsLint = lintACR({
+    meta: { productName: 'HistApp', edition: 'WCAG', wcagVersion: '2.1', reportDate: '2026-12-01' },
+    entries: [{ criterionId: '4.1.1', conformance: 'Partially Supports', remarks: 'Historical duplicate IDs.', manualVerified: true }],
+  });
+  assert.equal(obsLint.findings.some((f) => f.ruleId === 'RF-09' && f.criterionId === '4.1.1'), false);
 });
 
 console.log(`\nAll ${passed} Adversarial & Invariant QA tests passed.\n`);
